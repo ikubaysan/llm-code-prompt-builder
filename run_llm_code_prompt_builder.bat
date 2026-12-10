@@ -2,42 +2,61 @@
 setlocal
 
 REM -----------------------------------------
-REM Change to the directory of this script
+REM Configuration
+REM -----------------------------------------
+set "KEEP_CONSOLE_OPEN=false"
+
+REM -----------------------------------------
+REM Change to the script's directory
 REM -----------------------------------------
 cd /d "%~dp0"
 
-echo ==============================
-echo  LLM Code Prompt Builder
-echo ==============================
-
 REM -----------------------------------------
-REM Create venv if missing
+REM Create virtual environment if missing
 REM -----------------------------------------
-if not exist "venv" (
-    echo Virtual environment not found. Creating venv...
+if not exist "venv\Scripts\python.exe" (
+    echo Creating virtual environment...
     python -m venv venv
-    if errorlevel 1 (
-        echo Failed to create virtual environment.
-        pause
-        exit /b 1
-    )
-    echo Installing requirements...
-    call venv\Scripts\python.exe -m pip install --upgrade pip
-    call venv\Scripts\python.exe -m pip install -r requirements.txt
+
+    if errorlevel 1 goto error
 )
 
 REM -----------------------------------------
-REM Activate the venv
+REM Install or update missing dependencies
 REM -----------------------------------------
-echo Activating virtual environment...
-call venv\Scripts\activate
+echo Checking dependencies...
+"venv\Scripts\python.exe" -m pip install -r requirements.txt --quiet
+
+if errorlevel 1 goto error
 
 REM -----------------------------------------
-REM Run your Python script
+REM Launch application
 REM -----------------------------------------
-echo Running main.py...
-python main.py
-echo Script finished.
+if /i "%KEEP_CONSOLE_OPEN%"=="true" (
+    echo Running with console enabled...
 
+    "venv\Scripts\python.exe" "LLMCodePromptBuilder.py"
+
+    if errorlevel 1 goto error
+
+    echo.
+    echo Application closed.
+    pause
+) else (
+    start "" "venv\Scripts\pythonw.exe" "LLMCodePromptBuilder.py"
+
+    if errorlevel 1 goto error
+)
+
+endlocal
+exit /b 0
+
+REM -----------------------------------------
+REM Error handling
+REM -----------------------------------------
+:error
+echo.
+echo An error occurred while running LLM Code Prompt Builder.
 pause
 endlocal
+exit /b 1
