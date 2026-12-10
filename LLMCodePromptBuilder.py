@@ -1,3195 +1,933 @@
-
-import tkinter as tk
-from tkinter import (
-    ttk,
-    filedialog,
-    scrolledtext,
-    simpledialog,
-    messagebox,
-    font,
-)
-from tkinterdnd2 import DND_FILES, TkinterDnD
-from datetime import datetime
 import os
+import sqlite3
 import logging
-import json
-
+import queue
+import threading
+from datetime import datetime
+import tkinter as tk
+from tkinter import ttk, filedialog, scrolledtext, simpledialog, messagebox, font
+from tkinterdnd2 import TkinterDnD, DND_FILES
+from watchdog.observers import Observer
+from watchdog.events import FileSystemEventHandler
 from Loggers import configure_console_logger
-
 
 configure_console_logger()
 logger = logging.getLogger(__name__)
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'directory_prompt_builder.sqlite3')
 
 
-DEFAULT_WHITELISTED_EXTENSIONS = [
-    "py",
-    "cs",
-    "cpp",
-    "json",
-]
-
-STATE_FILE_NAME = "llm_code_prompt_builder_state.json"
-STATE_VERSION = 2
-
-AUTO_SAVE_DELAY_MS = 750
-TIMESTAMP_UPDATE_INTERVAL_MS = 1000
+TREE_SCROLL_SPEED = 3
+PROMPT_SCROLL_SPEED = 3
 
 
-# ================================================================
-# Helpers
-# ================================================================
-
-def format_elapsed_time(seconds):
-    """
-    Convert elapsed seconds into a human-readable string.
-    """
-    seconds = max(0, int(seconds))
-
-    days, seconds = divmod(seconds, 86400)
-    hours, seconds = divmod(seconds, 3600)
-    minutes, seconds = divmod(seconds, 60)
-
-    parts = []
-
-    for value, unit in [
-        (days, "day"),
-        (hours, "hour"),
-        (minutes, "minute"),
-        (seconds, "second"),
-    ]:
-        if value > 0 or unit == "second":
-            suffix = "" if value == 1 else "s"
-            parts.append(f"{value} {unit}{suffix}")
-
-    return ", ".join(parts)
+def format_size(size):
+    if size is None:
+        return ''
+    if size < 1024:
+        return f'{size:,} B'
+    for unit in ('KB', 'MB', 'GB', 'TB', 'PB'):
+        size /= 1024
+        if size < 1024 or unit == 'PB':
+            return f'{size:,.1f} {unit}'
 
 
-def get_text(widget):
-    """
-    Retrieve Text widget contents without Tkinter's automatic
-    trailing newline.
-    """
-    return widget.get("1.0", "end-1c")
+def bind_fast_scroll(widget, speed):
+    remainder = 0
+
+    def scroll(event):
+        nonlocal remainder
+        if getattr(event, 'num', None) in (4, 5):
+            units = -speed if event.num == 4 else speed
+        else:
+            remainder += -event.delta * speed / 120
+            units = int(remainder)
+            remainder -= units
+        if units:
+            widget.yview_scroll(units, 'units')
+        return 'break'
+
+    for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+        widget.bind(sequence, scroll)
 
 
-def set_text(widget, text):
-    widget.delete("1.0", tk.END)
-    widget.insert("1.0", text)
+def norm(path):
+    return os.path.normcase(os.path.abspath(path))
 
 
-# ================================================================
-# File Information
-# ================================================================
-
-class FileInfo:
-    def __init__(self, master, file_path, selected=False):
-        self.file_path = file_path
-
-        self.check_var = tk.BooleanVar(
-            master=master,
-            value=selected,
-        )
-
-        self.censored_path = self.censor_username(file_path)
-
-        self.checkbox_frame = None
-        self.checkbox = None
-        self.filename_label = None
-        self.directory_label = None
-
-    @staticmethod
-    def censor_username(path):
-        separator = "\\" if "\\" in path else "/"
-        parts = path.split(separator)
-
-        for index, part in enumerate(parts):
-            if (
-                part.lower() == "users"
-                and index + 1 < len(parts)
-            ):
-                parts[index + 1] = "MyUsername"
-                break
-
-        return separator.join(parts)
+def inside(path, parent):
+    try:
+        return os.path.commonpath([path, parent]) == parent
+    except ValueError:
+        return False
 
 
-# ================================================================
-# Individual Session
-# ================================================================
+def censor(path):
+    parts = path.split(os.sep)
+    for i, part in enumerate(parts[:-1]):
+        if part.lower() == 'users':
+            parts[i+1] = 'MyUsername'
+            break
+    return os.sep.join(parts)
 
-class PromptBuilderSession(ttk.Frame):
-    """
-    A completely independent prompt builder session.
 
-    Each instance owns its own:
-        - Query
-        - Files and checkbox selections
-        - Settings
-        - Search filter
-        - Generated prompt
-        - Statistics
-        - Last update timestamp
-    """
+def content(widget):
+    return widget.get('1.0', 'end-1c')
 
-    def __init__(self, parent, app, name, state=None):
-        super().__init__(parent)
 
+def scan(root):
+    # Do not traverse symbolic links or Windows junctions.
+    nodes = {root: True}
+    sizes = {}
+    stack = [root]
+    errors = []
+    while stack:
+        directory = stack.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink() or getattr(os.path, 'isjunction', lambda p: False)(entry.path):
+                            continue
+                        path = norm(entry.path)
+                        if entry.is_dir(follow_symlinks=False):
+                            nodes[path] = True
+                            stack.append(path)
+                        elif entry.is_file(follow_symlinks=False):
+                            nodes[path] = False
+                            sizes[path] = entry.stat(follow_symlinks=False).st_size
+                    except OSError as exc:
+                        errors.append(str(exc))
+        except OSError as exc:
+            errors.append(str(exc))
+    return nodes, sizes, errors
+
+
+class ChangeHandler(FileSystemEventHandler):
+    def __init__(self, events, key):
+        self.events = events
+        self.key = key
+
+    def on_any_event(self, event):
+        if event.event_type in ('created', 'deleted', 'moved') or (event.event_type == 'modified' and not event.is_directory):
+            self.events.put(('change', self.key))
+
+
+class Session(ttk.Frame):
+    def __init__(self, app, record):
+        super().__init__(app.tabs)
         self.app = app
-        self.name = name
-
-        self.file_entries = {}
-
-        self.last_update = None
-        self.last_query_text = ""
-
-        self.loading_state = True
-
-        # --------------------------------------------------------
-        # Fonts
-        # --------------------------------------------------------
-
-        self.filename_normal_font = font.nametofont(
-            "TkDefaultFont"
-        ).copy()
-
-        self.filename_normal_font.configure(
-            weight="normal"
-        )
-
-        self.filename_bold_font = (
-            self.filename_normal_font.copy()
-        )
-
-        self.filename_bold_font.configure(
-            weight="bold"
-        )
-
-        self.directory_font = font.nametofont(
-            "TkDefaultFont"
-        ).copy()
-
-        default_size = self.directory_font.cget("size")
-
-        if default_size > 0:
-            self.directory_font.configure(
-                size=max(8, default_size - 1)
-            )
-
-        elif default_size < 0:
-            self.directory_font.configure(
-                size=min(-8, default_size + 1)
-            )
-
-        # --------------------------------------------------------
-        # Session Variables
-        # --------------------------------------------------------
-
-        self.recursion_var = tk.BooleanVar(
-            master=self,
-            value=False,
-        )
-
-        self.whitelist_var = tk.StringVar(
-            master=self,
-            value=", ".join(
-                DEFAULT_WHITELISTED_EXTENSIONS
-            ),
-        )
-
-        self.max_total_file_chars_var = tk.StringVar(
-            master=self,
-            value="",
-        )
-
-        self.path_var = tk.StringVar(
-            master=self,
-            value="",
-        )
-
-        self.search_var = tk.StringVar(
-            master=self,
-            value="",
-        )
-
-        # --------------------------------------------------------
-        # Build UI
-        # --------------------------------------------------------
-
-        self.build_query_section()
-        self.add_separator()
-
-        self.build_options_section()
-        self.build_path_section()
-        self.build_drag_drop_section()
-        self.build_file_buttons()
-
-        self.add_separator()
-
-        self.build_prompt_section()
-
-        # --------------------------------------------------------
-        # Restore Session
-        # --------------------------------------------------------
-
-        if state:
-            self.load_state(state)
-
-        self.loading_state = False
-
-        self.bind_state_events()
-
-        self.filter_files()
-        self.update_file_selection_count()
-        self.update_timestamp_label_text()
-
-    # ============================================================
-    # UI Construction
-    # ============================================================
-
-    def add_separator(self):
-        ttk.Separator(
-            self,
-            orient=tk.HORIZONTAL,
-        ).pack(
-            fill=tk.X,
-            padx=10,
-            pady=5,
-        )
-
-    def build_query_section(self):
-        self.query_frame = tk.Frame(self)
-
-        self.query_frame.pack(
-            side=tk.TOP,
-            fill=tk.X,
-            padx=10,
-            pady=5,
-        )
-
-        tk.Label(
-            self.query_frame,
-            text="Query:",
-        ).pack(
-            side=tk.LEFT,
-            anchor="n",
-        )
-
-        self.query_input = scrolledtext.ScrolledText(
-            self.query_frame,
-            height=5,
-            wrap=tk.WORD,
-        )
-
-        self.query_input.pack(
-            side=tk.LEFT,
-            expand=True,
-            fill=tk.X,
-            padx=(5, 0),
-        )
-
-    def build_options_section(self):
-        self.options_frame = tk.Frame(self)
-
-        self.options_frame.pack(
-            side=tk.TOP,
-            fill=tk.X,
-            padx=10,
-            pady=5,
-        )
-
-        # Recursion
-
-        self.recursion_checkbox = tk.Checkbutton(
-            self.options_frame,
-            text="Recursively Add Files in Subfolders",
-            variable=self.recursion_var,
-        )
-
-        self.recursion_checkbox.pack(
-            side=tk.LEFT
-        )
-
-        # Extension whitelist
-
-        tk.Label(
-            self.options_frame,
-            text="Whitelisted Extensions:",
-        ).pack(
-            side=tk.LEFT,
-            padx=(10, 5),
-        )
-
-        self.whitelist_entry = tk.Entry(
-            self.options_frame,
-            textvariable=self.whitelist_var,
-        )
-
-        self.whitelist_entry.pack(
-            side=tk.LEFT,
-            fill=tk.X,
-            expand=True,
-            padx=(0, 10),
-        )
-
-        # Maximum total characters
-
-        tk.Label(
-            self.options_frame,
-            text="Max Total File Chars:",
-        ).pack(
-            side=tk.LEFT,
-            padx=5,
-        )
-
-        self.max_total_file_chars_entry = tk.Entry(
-            self.options_frame,
-            textvariable=self.max_total_file_chars_var,
-            width=10,
-        )
-
-        self.max_total_file_chars_entry.pack(
-            side=tk.LEFT
-        )
-
-        self.max_total_file_chars_entry.bind(
-            "<FocusOut>",
-            self.on_max_total_file_chars_change,
-        )
-
-        self.max_total_file_chars_entry.bind(
-            "<Return>",
-            self.on_max_total_file_chars_change,
-        )
-
-    def build_path_section(self):
-        self.manual_entry_frame = tk.Frame(self)
-
-        self.manual_entry_frame.pack(
-            side=tk.TOP,
-            fill=tk.X,
-            padx=10,
-            pady=5,
-        )
-
-        self.path_entry = tk.Entry(
-            self.manual_entry_frame,
-            textvariable=self.path_var,
-        )
-
-        self.path_entry.pack(
-            side=tk.LEFT,
-            expand=True,
-            fill=tk.X,
-        )
-
-        self.path_entry.bind(
-            "<Return>",
-            self.add_path,
-        )
-
-        tk.Button(
-            self.manual_entry_frame,
-            text="Add Path",
-            command=self.add_path,
-        ).pack(
-            side=tk.RIGHT,
-            padx=(5, 0),
-        )
-
-    def build_drag_drop_section(self):
-        self.drag_drop_frame = tk.Frame(
-            self,
-            height=65,
-            bg="light grey",
-        )
-
-        self.drag_drop_frame.pack(
-            side=tk.TOP,
-            fill=tk.X,
-            padx=10,
-            pady=5,
-        )
-
-        self.drag_drop_frame.pack_propagate(False)
-
-        self.drag_drop_label = tk.Label(
-            self.drag_drop_frame,
-            text="Drag Files or Folders Here",
-            bg="light grey",
-        )
-
-        self.drag_drop_label.pack(
-            expand=True
-        )
-
-        # Register both widgets so dropping directly onto
-        # the label also works.
-
-        for widget in [
-            self.drag_drop_frame,
-            self.drag_drop_label,
-        ]:
-            widget.drop_target_register(
-                DND_FILES
-            )
-
-            widget.dnd_bind(
-                "<<Drop>>",
-                self.drop,
-            )
-
-    def build_file_buttons(self):
-        self.button_frame = tk.Frame(self)
-
-        self.button_frame.pack(
-            side=tk.TOP,
-            fill=tk.X,
-            padx=10,
-            pady=5,
-        )
-
-        tk.Button(
-            self.button_frame,
-            text="Select File",
-            command=self.select_file,
-        ).pack(
-            side=tk.LEFT
-        )
-
-        tk.Button(
-            self.button_frame,
-            text="Select Folder",
-            command=self.select_folder,
-        ).pack(
-            side=tk.LEFT,
-            padx=5,
-        )
-
-    def build_prompt_section(self):
-        self.prompt_frame = ttk.Panedwindow(
-            self,
-            orient=tk.HORIZONTAL,
-        )
-
-        self.prompt_frame.pack(
-            fill=tk.BOTH,
-            expand=True,
-            padx=10,
-            pady=5,
-        )
-
-        self.file_controls_frame = tk.Frame(
-            self.prompt_frame
-        )
-
-        self.prompt_controls_frame = tk.Frame(
-            self.prompt_frame
-        )
-
-        self.prompt_frame.add(
-            self.file_controls_frame,
-            weight=1,
-        )
-
-        self.prompt_frame.add(
-            self.prompt_controls_frame,
-            weight=1,
-        )
-
-        self.build_file_controls()
-        self.build_prompt_controls()
-
-    def build_file_controls(self):
-        # --------------------------------------------------------
-        # Selection Buttons
-        # --------------------------------------------------------
-
-        self.selection_buttons_frame = tk.Frame(
-            self.file_controls_frame
-        )
-
-        self.selection_buttons_frame.pack(
-            fill=tk.X,
-            pady=5,
-        )
-
-        buttons = [
-            ("Select All", self.select_all),
-            ("Deselect All", self.deselect_all),
-            ("Remove Selected", self.remove_selected),
-            ("Remove All", self.remove_all),
-        ]
-
-        for text, command in buttons:
-            tk.Button(
-                self.selection_buttons_frame,
-                text=text,
-                command=command,
-            ).pack(
-                side=tk.LEFT,
-                padx=3,
-            )
-
-        # --------------------------------------------------------
-        # Search
-        # --------------------------------------------------------
-
-        self.search_frame = tk.Frame(
-            self.file_controls_frame
-        )
-
-        self.search_frame.pack(
-            fill=tk.X,
-            pady=5,
-        )
-
-        tk.Label(
-            self.search_frame,
-            text="Search:",
-        ).pack(
-            side=tk.LEFT,
-            padx=5,
-        )
-
-        self.search_entry = tk.Entry(
-            self.search_frame,
-            textvariable=self.search_var,
-        )
-
-        self.search_entry.pack(
-            side=tk.LEFT,
-            fill=tk.X,
-            expand=True,
-            padx=(0, 10),
-        )
-
-        # --------------------------------------------------------
-        # Scrollable File List
-        # --------------------------------------------------------
-
-        self.file_list_container = tk.Frame(
-            self.file_controls_frame
-        )
-
-        self.file_list_container.pack(
-            fill=tk.BOTH,
-            expand=True,
-        )
-
-        self.file_list_canvas = tk.Canvas(
-            self.file_list_container,
-            borderwidth=0,
-            highlightthickness=0,
-        )
-
-        self.file_list_frame = tk.Frame(
-            self.file_list_canvas
-        )
-
-        self.file_list_scrollbar = tk.Scrollbar(
-            self.file_list_container,
-            orient=tk.VERTICAL,
-            command=self.file_list_canvas.yview,
-        )
-
-        self.file_list_canvas.configure(
-            yscrollcommand=self.file_list_scrollbar.set
-        )
-
-        self.file_list_scrollbar.pack(
-            side=tk.RIGHT,
-            fill=tk.Y,
-        )
-
-        self.file_list_canvas.pack(
-            side=tk.LEFT,
-            fill=tk.BOTH,
-            expand=True,
-        )
-
-        self.file_list_window = (
-            self.file_list_canvas.create_window(
-                (0, 0),
-                window=self.file_list_frame,
-                anchor="nw",
-            )
-        )
-
-        self.file_list_frame.bind(
-            "<Configure>",
-            self.on_frame_configure,
-        )
-
-        self.file_list_canvas.bind(
-            "<Configure>",
-            self.on_canvas_configure,
-        )
-
-    def build_prompt_controls(self):
-        # --------------------------------------------------------
-        # Update Button
-        # --------------------------------------------------------
-
-        tk.Button(
-            self.prompt_controls_frame,
-            text="Update Prompt",
-            command=self.update_prompt,
-        ).pack(
-            side=tk.TOP,
-            pady=5,
-        )
-
-        # --------------------------------------------------------
-        # Prompt Display
-        # --------------------------------------------------------
-
-        tk.Label(
-            self.prompt_controls_frame,
-            text="Prompt:",
-        ).pack(
-            side=tk.TOP
-        )
-
-        self.text_display = scrolledtext.ScrolledText(
-            self.prompt_controls_frame,
-            state=tk.DISABLED,
-            height=10,
-            wrap=tk.WORD,
-        )
-
-        self.text_display.pack(
-            fill=tk.BOTH,
-            expand=True,
-        )
-
-        # --------------------------------------------------------
-        # Clipboard Button
-        # --------------------------------------------------------
-
-        tk.Button(
-            self.prompt_controls_frame,
-            text="Copy to Clipboard",
-            command=self.copy_to_clipboard,
-        ).pack(
-            side=tk.TOP,
-            pady=5,
-        )
-
-        # --------------------------------------------------------
-        # Statistics
-        # --------------------------------------------------------
-
-        self.stats_update_frame = tk.Frame(
-            self.prompt_controls_frame
-        )
-
-        self.stats_update_frame.pack(
-            fill=tk.X
-        )
-
-        self.file_selection_count_label = tk.Label(
-            self.stats_update_frame,
-            text="Selected Files: 0",
-        )
-
-        self.file_selection_count_label.pack(
-            side=tk.LEFT,
-            padx=5,
-        )
-
-        self.char_count_label = tk.Label(
-            self.stats_update_frame,
-            text="Characters: 0",
-        )
-
-        self.char_count_label.pack(
-            side=tk.LEFT,
-            padx=5,
-        )
-
-        self.word_count_label = tk.Label(
-            self.stats_update_frame,
-            text="Words: 0",
-        )
-
-        self.word_count_label.pack(
-            side=tk.LEFT,
-            padx=5,
-        )
-
-        self.update_timestamp_label = tk.Label(
-            self.prompt_controls_frame,
-            text="Last Update: N/A",
-            anchor="w",
-            justify=tk.LEFT,
-        )
-
-        self.update_timestamp_label.pack(
-            fill=tk.X,
-            padx=5,
-            pady=5,
-        )
-
-    # ============================================================
-    # Automatic State Saving
-    # ============================================================
-
-    def bind_state_events(self):
-        for variable in [
-            self.recursion_var,
-            self.whitelist_var,
-            self.max_total_file_chars_var,
-            self.path_var,
-        ]:
-            variable.trace_add(
-                "write",
-                self.on_state_changed,
-            )
-
-        self.search_var.trace_add(
-            "write",
-            self.on_search_changed,
-        )
-
-        self.query_input.edit_modified(False)
-
-        self.query_input.bind(
-            "<<Modified>>",
-            self.on_query_changed,
-        )
-
-    def on_state_changed(self, *args):
-        self.save_state()
-
-    def on_query_changed(self, event=None):
-        if self.query_input.edit_modified():
-            self.query_input.edit_modified(False)
-            self.save_state()
-
-    def on_search_changed(self, *args):
-        self.filter_files()
-        self.save_state()
-
-    def save_state(self):
-        """
-        Ask the main application to automatically save all
-        sessions using a debounced save operation.
-        """
-        if not self.loading_state:
-            self.app.schedule_save()
-
-    def get_state(self):
-        """
-        Serialize this session independently of other tabs.
-        """
-        return {
-            "name": self.name,
-
-            "whitelisted_extensions":
-                self.get_whitelisted_extensions(),
-
-            "whitelist_text":
-                self.whitelist_var.get(),
-
-            "recursive":
-                self.recursion_var.get(),
-
-            "max_total_file_chars":
-                self.max_total_file_chars_var.get(),
-
-            "manual_path":
-                self.path_var.get(),
-
-            "search":
-                self.search_var.get(),
-
-            "query":
-                get_text(self.query_input),
-
-            "last_query":
-                self.last_query_text,
-
-            "generated_prompt":
-                get_text(self.text_display),
-
-            "last_update": (
-                self.last_update.isoformat()
-                if self.last_update
-                else None
-            ),
-
-            "files": [
-                {
-                    "path": path,
-                    "selected": bool(
-                        info.check_var.get()
-                    ),
-                }
-                for path, info in self.file_entries.items()
-            ],
-        }
-
-    def load_state(self, state):
-        # --------------------------------------------------------
-        # Settings
-        # --------------------------------------------------------
-
-        whitelist_text = state.get(
-            "whitelist_text"
-        )
-
-        if whitelist_text is None:
-            extensions = state.get(
-                "whitelisted_extensions",
-                DEFAULT_WHITELISTED_EXTENSIONS,
-            )
-
-            if not isinstance(extensions, list):
-                extensions = DEFAULT_WHITELISTED_EXTENSIONS
-
-            whitelist_text = ", ".join(
-                str(ext) for ext in extensions
-            )
-
-        self.whitelist_var.set(
-            whitelist_text
-        )
-
-        self.recursion_var.set(
-            bool(state.get("recursive", False))
-        )
-
-        self.max_total_file_chars_var.set(
-            str(
-                state.get(
-                    "max_total_file_chars",
-                    "",
-                ) or ""
-            )
-        )
-
-        self.path_var.set(
-            state.get("manual_path", "")
-        )
-
-        self.search_var.set(
-            state.get("search", "")
-        )
-
-        # --------------------------------------------------------
-        # Query
-        # --------------------------------------------------------
-
-        self.last_query_text = state.get(
-            "last_query",
-            "",
-        )
-
-        query = state.get(
-            "query",
-            self.last_query_text,
-        )
-
-        set_text(
-            self.query_input,
-            query,
-        )
-
-        # --------------------------------------------------------
-        # Files
-        # --------------------------------------------------------
-
-        for file_state in state.get("files", []):
-            path = file_state.get("path")
-
-            if not path:
-                continue
-
-            selected = bool(
-                file_state.get("selected", False)
-            )
-
-            # Restore previously saved files even if they
-            # no longer match the whitelist or their drive
-            # is temporarily disconnected.
-
-            self.add_file(
-                path,
-                selected=selected,
-                ignore_whitelist=True,
-                refresh=False,
-            )
-
-        # --------------------------------------------------------
-        # Generated Prompt
-        # --------------------------------------------------------
-
-        prompt_text = state.get(
-            "generated_prompt",
-            "",
-        )
-
-        self.set_prompt_text(prompt_text)
-
-        # --------------------------------------------------------
-        # Timestamp
-        # --------------------------------------------------------
-
-        saved_timestamp = state.get(
-            "last_update"
-        )
-
-        if saved_timestamp:
-            try:
-                self.last_update = (
-                    datetime.fromisoformat(
-                        saved_timestamp
-                    )
-                )
-
-            except (ValueError, TypeError):
-                self.last_update = None
-
-        self.filter_files()
-        self.update_timestamp_label_text()
-
-    # ============================================================
-    # Session Empty Check
-    # ============================================================
-
-    def is_empty(self):
-        """
-        Determine whether this session can be closed without
-        asking for confirmation.
-
-        A session is empty when it has no files, query,
-        generated prompt, or customized settings.
-
-        A session name alone does not make it non-empty.
-        """
-        return not any([
-            bool(self.file_entries),
-
-            bool(
-                get_text(self.query_input).strip()
-            ),
-
-            bool(
-                get_text(self.text_display).strip()
-            ),
-
-            bool(
-                self.last_query_text.strip()
-            ),
-
-            self.last_update is not None,
-
-            bool(
-                self.path_var.get().strip()
-            ),
-
-            bool(
-                self.search_var.get().strip()
-            ),
-
-            self.recursion_var.get(),
-
-            self.get_whitelisted_extensions()
-            != DEFAULT_WHITELISTED_EXTENSIONS,
-
-            self.max_total_file_chars_var.get().strip()
-            not in ("", "0"),
-        ])
-
-    # ============================================================
-    # Settings
-    # ============================================================
-
-    def get_whitelisted_extensions(self):
-        return [
-            ext.strip().lower().lstrip(".")
-            for ext in self.whitelist_var.get().split(",")
-            if ext.strip().lstrip(".")
-        ]
-
-    def on_max_total_file_chars_change(
-        self,
-        event=None,
-    ):
-        value = (
-            self.max_total_file_chars_var.get().strip()
-        )
-
-        if not value:
-            return
-
-        try:
-            parsed_value = int(value)
-
-            if parsed_value < 0:
-                raise ValueError
-
-        except ValueError:
-            logger.warning(
-                "[%s] Invalid maximum character limit '%s'. "
-                "Resetting to 0.",
-                self.name,
-                value,
-            )
-
-            self.max_total_file_chars_var.set("0")
-
-        self.save_state()
-
-    def get_max_total_file_chars(self):
-        value = (
-            self.max_total_file_chars_var.get().strip()
-        )
-
-        try:
-            return max(0, int(value))
-
-        except ValueError:
-            return 0
-
-    # ============================================================
-    # File Selection
-    # ============================================================
-
-    def on_file_checkbox_toggled(self):
-        self.update_file_selection_count()
-        self.save_state()
-
-    def update_file_selection_count(self):
-        """
-        Update both the selected file count and the filename
-        appearance.
-
-        Selected files have bold filenames.
-        Unselected files have normal filenames.
-        """
-        count = 0
-
-        for info in self.file_entries.values():
-            selected = info.check_var.get()
-
-            if selected:
-                count += 1
-
-            if info.filename_label is not None:
-                desired_font = (
-                    self.filename_bold_font
-                    if selected
-                    else self.filename_normal_font
-                )
-
-                # Avoid unnecessarily reconfiguring labels
-                # whose font is already correct.
-
-                if (
-                    str(info.filename_label.cget("font"))
-                    != str(desired_font)
-                ):
-                    info.filename_label.configure(
-                        font=desired_font
-                    )
-
-        self.file_selection_count_label.config(
-            text=f"Selected Files: {count}"
-        )
-
-    def matches_search(self, file_path):
-        search_term = (
-            self.search_var.get().strip().lower()
-        )
-
-        return search_term in file_path.lower()
-
-    def select_all(self):
-        """
-        Select all files matching the search filter
-        in this session only.
-        """
-        for info in self.file_entries.values():
-            if self.matches_search(info.file_path):
-                info.check_var.set(True)
-
-        self.update_file_selection_count()
-        self.save_state()
-
-    def deselect_all(self):
-        """
-        Deselect all files matching the search filter
-        in this session only.
-        """
-        for info in self.file_entries.values():
-            if self.matches_search(info.file_path):
-                info.check_var.set(False)
-
-        self.update_file_selection_count()
-        self.save_state()
-
-    def remove_selected(self):
-        """
-        Remove checked files from this session only,
-        including checked files hidden by the search filter.
-        """
-        selected_paths = [
-            path
-            for path, info in self.file_entries.items()
-            if info.check_var.get()
-        ]
-
-        for path in selected_paths:
-            self.remove_file(path)
-
-        self.filter_files()
-        self.save_state()
-
-    def remove_all(self):
-        """
-        Remove all files matching the search filter
-        in this session only.
-        """
-        paths_to_remove = [
-            path
-            for path in self.file_entries
-            if self.matches_search(path)
-        ]
-
-        for path in paths_to_remove:
-            self.remove_file(path)
-
-        self.filter_files()
-        self.save_state()
-
-    def remove_file(self, path):
-        info = self.file_entries.pop(
-            path,
-            None,
-        )
-
-        if info is not None:
-            info.checkbox_frame.destroy()
-
-    # ============================================================
-    # File List Management
-    # ============================================================
-
-    def filter_files(self, event=None):
-        for info in self.file_entries.values():
-            info.checkbox_frame.pack_forget()
-
-        for path in sorted(
-            self.file_entries,
-            key=str.lower,
-        ):
-            if self.matches_search(path):
-                self.file_entries[
-                    path
-                ].checkbox_frame.pack(
-                    anchor="w",
-                    fill=tk.X,
-                    pady=2,
-                )
-
-        self.update_file_selection_count()
-        self.on_frame_configure()
-
-    def add_file(
-        self,
-        file_path,
-        selected=False,
-        ignore_whitelist=False,
-        refresh=True,
-    ):
-        file_path = os.path.normpath(
-            file_path
-        )
-
-        if file_path in self.file_entries:
-            return
-
-        extension = (
-            os.path.splitext(file_path)[1]
-            .lower()
-            .lstrip(".")
-        )
-
-        whitelist = (
-            self.get_whitelisted_extensions()
-        )
-
-        if (
-            not ignore_whitelist
-            and whitelist
-            and extension not in whitelist
-        ):
-            logger.info(
-                "[%s] Skipping %s because extension '%s' "
-                "is not whitelisted.",
-                self.name,
-                file_path,
-                extension,
-            )
-            return
-
-        file_info = FileInfo(
-            master=self,
-            file_path=file_path,
-            selected=selected,
-        )
-
-        file_info.checkbox_frame = tk.Frame(
-            self.file_list_frame
-        )
-
-        # --------------------------------------------------------
-        # Checkbox
-        # --------------------------------------------------------
-
-        file_info.checkbox = tk.Checkbutton(
-            file_info.checkbox_frame,
-            variable=file_info.check_var,
-            command=self.on_file_checkbox_toggled,
-        )
-
-        file_info.checkbox.pack(
-            side=tk.LEFT,
-            anchor="n",
-        )
-
-        # --------------------------------------------------------
-        # Filename and Directory
-        # --------------------------------------------------------
-
-        labels_frame = tk.Frame(
-            file_info.checkbox_frame
-        )
-
-        labels_frame.pack(
-            side=tk.LEFT,
-            fill=tk.X,
-            expand=True,
-        )
-
-        filename = os.path.basename(
-            file_info.censored_path
-        )
-
-        directory = os.path.dirname(
-            file_info.censored_path
-        )
-
-        wraplength = max(
-            100,
-            self.file_list_canvas.winfo_width() - 45,
-        )
-
-        # Filename is bold only when selected.
-
-        file_info.filename_label = tk.Label(
-            labels_frame,
-            text=filename,
-            font=(
-                self.filename_bold_font
-                if selected
-                else self.filename_normal_font
-            ),
-            anchor="w",
-            justify=tk.LEFT,
-            wraplength=wraplength,
-            cursor="hand2",
-        )
-
-        file_info.filename_label.pack(
-            fill=tk.X
-        )
-
-        # Smaller directory path underneath.
-
-        file_info.directory_label = tk.Label(
-            labels_frame,
-            text=directory,
-            font=self.directory_font,
-            fg="#666666",
-            anchor="w",
-            justify=tk.LEFT,
-            wraplength=wraplength,
-            cursor="hand2",
-        )
-
-        file_info.directory_label.pack(
-            fill=tk.X
-        )
-
-        # Clicking either label toggles the checkbox.
-
-        for label in [
-            file_info.filename_label,
-            file_info.directory_label,
-        ]:
-            label.bind(
-                "<Button-1>",
-                lambda event, cb=file_info.checkbox:
-                    cb.invoke(),
-            )
-
-        self.file_entries[file_path] = file_info
-
-        # Register shortcuts for newly created file widgets.
-
-        self.app.register_shortcut_widgets(
-            file_info.checkbox_frame
-        )
-
-        if refresh:
-            self.filter_files()
-            self.save_state()
-
-    def process_file_path(
-        self,
-        file_path,
-        refresh=True,
-    ):
-        file_path = file_path.strip()
-
-        if (
-            len(file_path) >= 2
-            and file_path[0] == file_path[-1]
-            and file_path[0] in ['"', "'"]
-        ):
-            file_path = file_path[1:-1]
-
-        if not file_path:
-            return
-
-        normalized_path = os.path.normpath(
-            file_path
-        )
-
-        if normalized_path in self.file_entries:
-            return
-
-        if not os.path.exists(normalized_path):
-            logger.warning(
-                "[%s] Path does not exist: %s",
-                self.name,
-                normalized_path,
-            )
-            return
-
-        if os.path.isdir(normalized_path):
-            self.process_directory(
-                normalized_path,
-                refresh=False,
-            )
-
-        else:
-            self.add_file(
-                normalized_path,
-                refresh=False,
-            )
-
-        if refresh:
-            self.filter_files()
-            self.save_state()
-
-    def process_directory(
-        self,
-        dir_path,
-        refresh=True,
-    ):
-        for root, dirs, files in os.walk(dir_path):
-            for filename in files:
-                file_path = os.path.normpath(
-                    os.path.join(
-                        root,
-                        filename,
-                    )
-                )
-
-                self.add_file(
-                    file_path,
-                    refresh=False,
-                )
-
-            if not self.recursion_var.get():
-                break
-
-        # Refresh only once after processing the directory.
-
-        if refresh:
-            self.filter_files()
-            self.save_state()
-
-    # ============================================================
-    # Canvas / Scrolling
-    # ============================================================
-
-    def on_frame_configure(self, event=None):
-        self.file_list_canvas.configure(
-            scrollregion=(
-                self.file_list_canvas.bbox("all")
-                or (0, 0, 0, 0)
-            )
-        )
-
-    def on_canvas_configure(self, event):
-        self.file_list_canvas.itemconfigure(
-            self.file_list_window,
-            width=event.width,
-        )
-
-        wraplength = max(
-            100,
-            event.width - 45,
-        )
-
-        for info in self.file_entries.values():
-            info.filename_label.configure(
-                wraplength=wraplength
-            )
-
-            info.directory_label.configure(
-                wraplength=wraplength
-            )
-
-    def on_mouse_wheel(self, event):
-        if getattr(event, "num", None) == 4:
-            units = -1
-
-        elif getattr(event, "num", None) == 5:
-            units = 1
-
-        else:
-            delta = getattr(event, "delta", 0)
-
-            if not delta:
-                return
-
-            units = -int(delta / 120)
-
-            if units == 0:
-                units = -1 if delta > 0 else 1
-
-        self.file_list_canvas.yview_scroll(
-            units,
-            "units",
-        )
-
-        return "break"
-
-    # ============================================================
-    # Path / Drag and Drop
-    # ============================================================
-
-    def add_path(self, event=None):
-        path = self.path_var.get().strip()
-
-        if path:
-            self.process_file_path(path)
-            self.path_var.set("")
-            self.save_state()
-
-    def select_file(self):
-        file_paths = filedialog.askopenfilenames(
-            parent=self.app
-        )
-
-        for file_path in file_paths:
-            self.process_file_path(
-                file_path,
-                refresh=False,
-            )
-
-        if file_paths:
-            self.filter_files()
-            self.save_state()
-
-    def select_folder(self):
-        folder_path = filedialog.askdirectory(
-            parent=self.app
-        )
-
-        if folder_path:
-            self.process_file_path(
-                folder_path
-            )
-
-    def drop(self, event):
-        try:
-            file_paths = self.tk.splitlist(
-                event.data
-            )
-
-        except tk.TclError:
-            logger.warning(
-                "[%s] Could not parse dropped paths: %s",
-                self.name,
-                event.data,
-            )
-            return
-
-        for file_path in file_paths:
-            self.process_file_path(
-                file_path,
-                refresh=False,
-            )
-
-        self.filter_files()
-        self.save_state()
-
-    # ============================================================
-    # Prompt Character Limiting
-    # ============================================================
-
-    @staticmethod
-    def truncate_content(content, max_chars):
-        """
-        Keep the beginning and end of the content.
-
-        The truncation separator does not count toward
-        the file-content character budget.
-        """
-        if max_chars <= 0:
-            return content
-
-        if len(content) <= max_chars:
-            return content
-
-        start_chars = max_chars // 2
-        end_chars = max_chars - start_chars
-
-        return (
-            content[:start_chars]
-            + "\n\n...\n\n"
-            + content[-end_chars:]
-        )
-
-    def allocate_file_character_limits(
-        self,
-        file_contents,
-        total_limit,
-    ):
-        """
-        Distribute the total file-content character budget
-        as evenly as possible across readable files.
-
-        Unused allocations from shorter files are
-        redistributed among longer files.
-        """
-        if total_limit <= 0:
-            return list(file_contents)
-
-        allocations = [
-            0 for _ in file_contents
-        ]
-
-        remaining_budget = total_limit
-
-        remaining_indices = [
-            index
-            for index, (_, content) in enumerate(
-                file_contents
-            )
-            if content
-        ]
-
-        while (
-            remaining_indices
-            and remaining_budget > 0
-        ):
-            share, remainder = divmod(
-                remaining_budget,
-                len(remaining_indices),
-            )
-
-            next_indices = []
-
-            for position, index in enumerate(
-                remaining_indices
-            ):
-                _, content = file_contents[index]
-
-                requested = share + (
-                    1 if position < remainder else 0
-                )
-
-                available = (
-                    len(content) - allocations[index]
-                )
-
-                granted = min(
-                    requested,
-                    available,
-                )
-
-                allocations[index] += granted
-                remaining_budget -= granted
-
-                if allocations[index] < len(content):
-                    next_indices.append(index)
-
-            remaining_indices = next_indices
-
-        result = []
-
-        for index, (file_info, content) in enumerate(
-            file_contents
-        ):
-            allocation = allocations[index]
-
-            if allocation <= 0:
-                truncated_content = ""
-
-            else:
-                truncated_content = (
-                    self.truncate_content(
-                        content,
-                        allocation,
-                    )
-                )
-
-            result.append(
-                (
-                    file_info,
-                    truncated_content,
-                )
-            )
-
-        return result
-
-    # ============================================================
-    # Prompt Generation
-    # ============================================================
-
-    def update_prompt(self):
-        checked_files = [
-            info
-            for info in self.file_entries.values()
-            if info.check_var.get()
-        ]
-
-        if not checked_files:
-            logger.info(
-                "[%s] No files selected.",
-                self.name,
-            )
-            return
-
-        query_text = get_text(
-            self.query_input
-        )
-
-        prompt_parts = [
-            query_text,
-            "\n\n",
-        ]
-
-        missing_paths = []
-        readable_files = []
-
-        # --------------------------------------------------------
-        # Read Selected Files
-        # --------------------------------------------------------
-
-        for file_info in checked_files:
-            path = file_info.file_path
-
-            if not os.path.exists(path):
-                logger.warning(
-                    "[%s] File missing, removing from list: %s",
-                    self.name,
-                    path,
-                )
-
-                missing_paths.append(path)
-                continue
-
-            try:
-                with open(
-                    path,
-                    "r",
-                    encoding="utf-8",
-                ) as file:
-                    content = file.read()
-
-                readable_files.append(
-                    (
-                        file_info,
-                        content,
-                    )
-                )
-
-            except (OSError, UnicodeError) as e:
-                logger.warning(
-                    "[%s] Error reading file %s: %s",
-                    self.name,
-                    path,
-                    e,
-                )
-
-        # --------------------------------------------------------
-        # Remove Missing Files
-        # --------------------------------------------------------
-
-        for path in missing_paths:
-            self.remove_file(path)
-
-        self.filter_files()
-
-        if not readable_files:
-            logger.warning(
-                "[%s] No selected files could be read.",
-                self.name,
-            )
-
-            self.save_state()
-            return
-
-        # --------------------------------------------------------
-        # Allocate Character Budget
-        # --------------------------------------------------------
-
-        max_total_file_chars = (
-            self.get_max_total_file_chars()
-        )
-
-        allocated_files = (
-            self.allocate_file_character_limits(
-                readable_files,
-                max_total_file_chars,
-            )
-        )
-
-        # --------------------------------------------------------
-        # Build Prompt
-        # --------------------------------------------------------
-
-        included_file_count = 0
-
-        for file_info, content in allocated_files:
-            if (
-                max_total_file_chars > 0
-                and not content
-            ):
-                logger.info(
-                    "[%s] No character allocation for: %s",
-                    self.name,
-                    file_info.file_path,
-                )
-
-                continue
-
-            prompt_parts.append(
-                f"CONTENTS OF "
-                f"{file_info.censored_path}:\n\n"
-                f"{content}\n\n"
-            )
-
-            included_file_count += 1
-
-        prompt_text = "".join(
-            prompt_parts
-        )
-
-        # --------------------------------------------------------
-        # Display Prompt
-        # --------------------------------------------------------
-
-        self.set_prompt_text(
-            prompt_text
-        )
-
-        self.last_query_text = query_text
-
-        self.last_update = (
-            datetime.now().astimezone()
-        )
-
-        self.update_timestamp_label_text()
-
-        logger.info(
-            "[%s] Prompt updated. "
-            "Included files: %d | Characters: %d | Words: %d",
-            self.name,
-            included_file_count,
-            len(prompt_text),
-            len(prompt_text.split()),
-        )
-
-        self.save_state()
-
-    def set_prompt_text(self, prompt_text):
-        self.text_display.config(
-            state=tk.NORMAL
-        )
-
-        set_text(
-            self.text_display,
-            prompt_text,
-        )
-
-        self.text_display.config(
-            state=tk.DISABLED
-        )
-
-        self.update_counts(
-            prompt_text
-        )
-
-    # ============================================================
-    # Timestamp
-    # ============================================================
-
-    def update_timestamp_label_text(self):
-        """
-        Called every second by the main application.
-
-        Example:
-            Last Update: 10:24:35 AM
-            (3 minutes, 12 seconds ago)
-        """
-        if self.last_update is None:
-            self.update_timestamp_label.config(
-                text="Last Update: N/A"
-            )
-            return
-
-        if self.last_update.tzinfo is not None:
-            now = datetime.now().astimezone()
-
-            displayed_timestamp = (
-                self.last_update.astimezone()
-            )
-
-        else:
-            now = datetime.now()
-            displayed_timestamp = self.last_update
-
-        elapsed_seconds = (
-            now - self.last_update
-        ).total_seconds()
-
-        elapsed_text = format_elapsed_time(
-            elapsed_seconds
-        )
-
-        formatted_time = (
-            displayed_timestamp.strftime(
-                "%I:%M:%S %p"
-            ).lstrip("0")
-        )
-
-        self.update_timestamp_label.config(
-            text=(
-                f"Last Update: {formatted_time} "
-                f"({elapsed_text} ago)"
-            )
-        )
-
-    # ============================================================
-    # Statistics / Clipboard
-    # ============================================================
-
-    def update_counts(self, text):
-        self.char_count_label.config(
-            text=f"Characters: {len(text):,}"
-        )
-
-        self.word_count_label.config(
-            text=f"Words: {len(text.split()):,}"
-        )
-
-    def copy_to_clipboard(self):
-        prompt_text = get_text(
-            self.text_display
-        )
-
-        self.app.clipboard_clear()
-
-        self.app.clipboard_append(
-            prompt_text
-        )
-
-        logger.info(
-            "[%s] Copied prompt to clipboard.",
-            self.name,
-        )
-
-
-# ================================================================
-# Main Application
-# ================================================================
-
-class LLMCodePromptBuilder(TkinterDnD.Tk):
-    """
-    Main application window.
-
-    Responsible for:
-        - Managing named session tabs
-        - Automatically saving and restoring all sessions
-        - Application-wide keyboard shortcuts
-        - Routing mouse scrolling
-        - Updating elapsed timestamps every second
-    """
-
-    def __init__(self):
-        super().__init__()
-
-        self.title(
-            "LLM Code Prompt Builder"
-        )
-
-        self.geometry("1200x800")
-        self.minsize(1000, 650)
-
-        self.sessions = {}
-
-        self.loading_state = True
-        self.closing = False
-
-        self.save_after_id = None
-        self.timestamp_after_id = None
-
-        self.shortcut_bindtag = (
-            "LLMCodePromptBuilderShortcuts"
-        )
-
-        self.state_file_path = os.path.join(
-            os.path.dirname(
-                os.path.abspath(__file__)
-            ),
-            STATE_FILE_NAME,
-        )
-
-        # --------------------------------------------------------
-        # Application Menu
-        # --------------------------------------------------------
-
-        self.build_menu_bar()
-
-        # --------------------------------------------------------
-        # Session Management Toolbar
-        # --------------------------------------------------------
-
-        self.session_toolbar = tk.Frame(self)
-
-        self.session_toolbar.pack(
-            side=tk.TOP,
-            fill=tk.X,
-            padx=10,
-            pady=5,
-        )
-
-        tk.Button(
-            self.session_toolbar,
-            text="+ New Session",
-            command=self.create_session_dialog,
-        ).pack(
-            side=tk.LEFT,
-            padx=(0, 5),
-        )
-
-        tk.Button(
-            self.session_toolbar,
-            text="Rename Session",
-            command=self.rename_active_session,
-        ).pack(
-            side=tk.LEFT,
-            padx=5,
-        )
-
-        tk.Button(
-            self.session_toolbar,
-            text="Close Session",
-            command=self.close_active_session,
-        ).pack(
-            side=tk.LEFT,
-            padx=5,
-        )
-
-        self.session_count_label = tk.Label(
-            self.session_toolbar,
-            text="Sessions: 0",
-        )
-
-        self.session_count_label.pack(
-            side=tk.RIGHT,
-            padx=10,
-        )
-
-        # --------------------------------------------------------
-        # Status Bar
-        # --------------------------------------------------------
-
-        self.build_status_bar()
-
-        # --------------------------------------------------------
-        # Session Tabs
-        # --------------------------------------------------------
-
-        self.notebook = ttk.Notebook(self)
-
-        self.notebook.pack(
-            fill=tk.BOTH,
-            expand=True,
-            padx=5,
-            pady=(0, 5),
-        )
-
-        self.notebook.bind(
-            "<<NotebookTabChanged>>",
-            self.on_tab_changed,
-        )
-
-        # Do not use notebook.enable_traversal().
-        # Custom keyboard bindings handle tab cycling.
-
-        # --------------------------------------------------------
-        # Keyboard Shortcuts
-        # --------------------------------------------------------
-
-        self.bind_keyboard_shortcuts()
-
-        # --------------------------------------------------------
-        # Restore Application State
-        # --------------------------------------------------------
-
-        self.load_state()
-
-        if not self.sessions:
-            self.create_session(
-                name="Default"
-            )
-
-        self.loading_state = False
-
-        self.update_session_count()
-        self.on_tab_changed()
-
-        # --------------------------------------------------------
-        # Automatically Save Window Geometry
-        # --------------------------------------------------------
-
-        self.bind(
-            "<Configure>",
-            self.on_window_configure,
-            add="+",
-        )
-
-        # --------------------------------------------------------
-        # Mouse Scrolling
-        # --------------------------------------------------------
-
-        self.bind_all(
-            "<MouseWheel>",
-            self.on_mouse_wheel,
-            add="+",
-        )
-
-        self.bind_all(
-            "<Button-4>",
-            self.on_mouse_wheel,
-            add="+",
-        )
-
-        self.bind_all(
-            "<Button-5>",
-            self.on_mouse_wheel,
-            add="+",
-        )
-
-        # --------------------------------------------------------
-        # Timestamp Timer
-        # --------------------------------------------------------
-
-        self.update_all_timestamps()
-
-        # --------------------------------------------------------
-        # Window Closing
-        # --------------------------------------------------------
-
-        self.protocol(
-            "WM_DELETE_WINDOW",
-            self.on_close,
-        )
-
-        # Automatically save newly initialized or migrated
-        # state, even if the user has not changed anything.
-
-        self.schedule_save()
-
-    # ============================================================
-    # Application Menu
-    # ============================================================
-
-    def build_menu_bar(self):
-        """
-        Build a native menu bar displaying keyboard shortcuts
-        alongside their corresponding actions.
-        """
-        self.menu_bar = tk.Menu(self)
-
-        # --------------------------------------------------------
-        # Session Menu
-        # --------------------------------------------------------
-
-        self.session_menu = tk.Menu(
-            self.menu_bar,
-            tearoff=False,
-        )
-
-        self.session_menu.add_command(
-            label="New Session",
-            accelerator="Ctrl+T",
-            command=self.create_session_dialog,
-        )
-
-        self.session_menu.add_command(
-            label="Rename Session",
-            accelerator="F2",
-            command=self.rename_active_session,
-        )
-
-        self.session_menu.add_command(
-            label="Close Session",
-            accelerator="Ctrl+W",
-            command=self.close_active_session,
-        )
-
-        self.session_menu.add_separator()
-
-        self.session_menu.add_command(
-            label="Next Session",
-            accelerator="Ctrl+Tab",
-            command=lambda: self.cycle_session(1),
-        )
-
-        self.session_menu.add_command(
-            label="Previous Session",
-            accelerator="Ctrl+Shift+Tab",
-            command=lambda: self.cycle_session(-1),
-        )
-
-        self.session_menu.add_separator()
-
-        self.session_menu.add_command(
-            label="Exit",
-            command=self.on_close,
-        )
-
-        self.menu_bar.add_cascade(
-            label="Session",
-            menu=self.session_menu,
-        )
-
-        # --------------------------------------------------------
-        # Prompt Menu
-        # --------------------------------------------------------
-
-        self.prompt_menu = tk.Menu(
-            self.menu_bar,
-            tearoff=False,
-        )
-
-        self.prompt_menu.add_command(
-            label="Update Prompt",
-            accelerator="Ctrl+R",
-            command=self.update_active_prompt,
-        )
-
-        self.prompt_menu.add_command(
-            label="Copy to Clipboard",
-            command=self.copy_active_prompt,
-        )
-
-        self.menu_bar.add_cascade(
-            label="Prompt",
-            menu=self.prompt_menu,
-        )
-
-        # --------------------------------------------------------
-        # Help Menu
-        # --------------------------------------------------------
-
-        self.help_menu = tk.Menu(
-            self.menu_bar,
-            tearoff=False,
-        )
-
-        self.help_menu.add_command(
-            label="Keyboard Shortcuts",
-            accelerator="F1",
-            command=self.show_keyboard_shortcuts,
-        )
-
-        self.menu_bar.add_cascade(
-            label="Help",
-            menu=self.help_menu,
-        )
-
-        self.config(
-            menu=self.menu_bar
-        )
-
-    # ============================================================
-    # Status Bar
-    # ============================================================
-
-    def build_status_bar(self):
-        self.status_bar = ttk.Frame(self)
-
-        self.status_bar.pack(
-            side=tk.BOTTOM,
-            fill=tk.X,
-            padx=5,
-            pady=(0, 5),
-        )
-
-        ttk.Separator(
-            self.status_bar,
-            orient=tk.HORIZONTAL,
-        ).pack(
-            fill=tk.X,
-            pady=(0, 5),
-        )
-
-        ttk.Label(
-            self.status_bar,
-            text=(
-                "Ctrl+Tab: Next session"
-                "    |    "
-                "Ctrl+Shift+Tab: Previous session"
-                "    |    "
-                "F1: Keyboard shortcuts"
-            ),
-            foreground="#666666",
-        ).pack(
-            side=tk.LEFT,
-            padx=5,
-        )
-
-        self.autosave_status_label = ttk.Label(
-            self.status_bar,
-            text="Auto-save enabled",
-            foreground="#666666",
-        )
-
-        self.autosave_status_label.pack(
-            side=tk.RIGHT,
-            padx=5,
-        )
-
-    # ============================================================
-    # Keyboard Shortcuts
-    # ============================================================
-
-    def bind_keyboard_shortcuts(self):
-        """
-        Register application-wide keyboard shortcuts.
-
-        A dedicated bind tag allows shortcuts to execute
-        before default Text and Entry widget bindings.
-        """
-        shortcuts = {
-            "<Control-Tab>":
-                self.on_next_session_shortcut,
-
-            "<Control-Shift-Tab>":
-                self.on_previous_session_shortcut,
-
-            "<Control-t>":
-                self.on_new_session_shortcut,
-
-            "<Control-w>":
-                self.on_close_session_shortcut,
-
-            "<Control-r>":
-                self.on_update_prompt_shortcut,
-
-            "<F2>":
-                self.on_rename_session_shortcut,
-
-            "<F1>":
-                self.on_shortcut_help,
-        }
-
-        for sequence, callback in shortcuts.items():
-            self.bind_class(
-                self.shortcut_bindtag,
-                sequence,
-                callback,
-            )
-
-        # Some Linux environments report Shift+Tab
-        # using the ISO_Left_Tab keysym.
-
-        try:
-            self.bind_class(
-                self.shortcut_bindtag,
-                "<Control-ISO_Left_Tab>",
-                self.on_previous_session_shortcut,
-            )
-
-        except tk.TclError:
-            pass
-
-        # Register all currently existing widgets.
-
-        self.register_shortcut_widgets(self)
-
-        # Also register widgets that are mapped later.
-
-        self.bind(
-            "<Map>",
-            self.on_shortcut_widget_mapped,
-            add="+",
-        )
-
-    def register_shortcut_widgets(self, widget):
-        """
-        Recursively register widgets for application shortcuts.
-
-        Dialog windows are excluded so shortcuts do not
-        interfere with naming or confirmation dialogs.
-        """
-        if widget.winfo_toplevel() is not self:
-            return
-
-        tags = widget.bindtags()
-
-        if self.shortcut_bindtag not in tags:
-            widget.bindtags(
-                (self.shortcut_bindtag,) + tags
-            )
-
-        for child in widget.winfo_children():
-            self.register_shortcut_widgets(
-                child
-            )
-
-    def on_shortcut_widget_mapped(self, event):
-        widget = event.widget
-
-        if widget.winfo_toplevel() is not self:
-            return
-
-        tags = widget.bindtags()
-
-        if self.shortcut_bindtag not in tags:
-            widget.bindtags(
-                (self.shortcut_bindtag,) + tags
-            )
-
-    def on_next_session_shortcut(self, event=None):
-        self.cycle_session(1)
-        return "break"
-
-    def on_previous_session_shortcut(self, event=None):
-        self.cycle_session(-1)
-        return "break"
-
-    def on_new_session_shortcut(self, event=None):
-        self.create_session_dialog()
-        return "break"
-
-    def on_close_session_shortcut(self, event=None):
-        self.close_active_session()
-        return "break"
-
-    def on_update_prompt_shortcut(self, event=None):
-        self.update_active_prompt()
-        return "break"
-
-    def on_rename_session_shortcut(self, event=None):
-        self.rename_active_session()
-        return "break"
-
-    def on_shortcut_help(self, event=None):
-        self.show_keyboard_shortcuts()
-        return "break"
-
-    def show_keyboard_shortcuts(self):
-        """
-        Display a reference window containing all shortcuts.
-        """
-        messagebox.showinfo(
-            "Keyboard Shortcuts",
-            (
-                "SESSION MANAGEMENT\n"
-                "\n"
-                "Ctrl + T    New session\n"
-                "Ctrl + W    Close session\n"
-                "F2          Rename session\n"
-                "\n"
-                "SESSION NAVIGATION\n"
-                "\n"
-                "Ctrl + Tab          Next session\n"
-                "Ctrl + Shift + Tab  Previous session\n"
-                "\n"
-                "PROMPT\n"
-                "\n"
-                "Ctrl + R    Update prompt\n"
-                "\n"
-                "HELP\n"
-                "\n"
-                "F1          Keyboard shortcuts\n"
-                "\n"
-                "All sessions are automatically saved."
-            ),
-            parent=self,
-        )
-
-    def update_active_prompt(self):
-        """
-        Update only the currently active session's prompt.
-        """
-        session = self.get_active_session()
-
-        if session is not None:
-            session.update_prompt()
-
-    def copy_active_prompt(self):
-        """
-        Copy only the currently active session's prompt.
-        """
-        session = self.get_active_session()
-
-        if session is not None:
-            session.copy_to_clipboard()
-
-    # ============================================================
-    # Session Navigation
-    # ============================================================
-
-    def cycle_session(self, direction):
-        """
-        Cycle through session tabs in either direction.
-
-        direction:
-            1  = next session
-            -1 = previous session
-
-        Navigation wraps around at either end.
-        """
-        tabs = self.notebook.tabs()
-
-        if len(tabs) <= 1:
-            return
-
-        current_tab = self.notebook.select()
-
-        if current_tab not in tabs:
-            self.notebook.select(tabs[0])
-
-        else:
-            current_index = tabs.index(
-                current_tab
-            )
-
-            next_index = (
-                current_index + direction
-            ) % len(tabs)
-
-            self.notebook.select(
-                tabs[next_index]
-            )
-
-        # Move keyboard focus to the newly active session.
-
-        session = self.get_active_session()
-
-        if session is not None:
-            session.query_input.focus_set()
-
-        self.schedule_save()
-
-    # ============================================================
-    # Session Management
-    # ============================================================
-
-    def get_active_session(self):
-        selected_tab = self.notebook.select()
-
-        if not selected_tab:
-            return None
-
-        return self.sessions.get(
-            selected_tab
-        )
-
-    def get_session_names(self):
-        return [
-            session.name
-            for session in self.sessions.values()
-        ]
-
-    def get_unique_session_name(
-        self,
-        base_name="Session",
-    ):
-        existing_names = {
-            name.casefold()
-            for name in self.get_session_names()
-        }
-
-        if base_name.casefold() not in existing_names:
-            return base_name
-
-        index = 2
-
-        while True:
-            candidate = f"{base_name} {index}"
-
-            if candidate.casefold() not in existing_names:
-                return candidate
-
-            index += 1
-
-    def create_session(
-        self,
-        name,
-        state=None,
-        select=True,
-    ):
-        name = self.get_unique_session_name(
-            name.strip() or "Session"
-        )
-
-        session = PromptBuilderSession(
-            parent=self.notebook,
-            app=self,
-            name=name,
-            state=state,
-        )
-
-        self.notebook.add(
-            session,
-            text=name,
-        )
-
-        tab_id = str(session)
-
-        self.sessions[tab_id] = session
-
-        # Register shortcuts for every widget in the
-        # newly created session.
-
-        self.register_shortcut_widgets(
-            session
-        )
-
-        if select:
-            self.notebook.select(
-                session
-            )
-
-            if not self.loading_state:
-                session.query_input.focus_set()
-
-        self.update_session_count()
-        self.schedule_save()
-
-        logger.info(
-            "Created session: %s",
-            name,
-        )
-
-        return session
-
-    def create_session_dialog(self):
-        suggested_name = (
-            self.get_unique_session_name(
-                "Session"
-            )
-        )
-
-        name = simpledialog.askstring(
-            "New Session",
-            "Enter a name for the new session:",
-            initialvalue=suggested_name,
-            parent=self,
-        )
-
-        if name is None:
-            return
-
-        name = name.strip()
-
-        if not name:
-            return
-
-        if name.casefold() in {
-            existing.casefold()
-            for existing in self.get_session_names()
-        }:
-            messagebox.showwarning(
-                "Duplicate Session Name",
-                f"A session named '{name}' already exists.",
-                parent=self,
-            )
-            return
-
-        self.create_session(
-            name=name
-        )
-
-    def rename_active_session(self):
-        session = self.get_active_session()
-
-        if session is None:
-            return
-
-        new_name = simpledialog.askstring(
-            "Rename Session",
-            "Enter a new name:",
-            initialvalue=session.name,
-            parent=self,
-        )
-
-        if new_name is None:
-            return
-
-        new_name = new_name.strip()
-
-        if not new_name:
-            return
-
-        if new_name == session.name:
-            return
-
-        existing_names = {
-            other.name.casefold()
-            for other in self.sessions.values()
-            if other is not session
-        }
-
-        if new_name.casefold() in existing_names:
-            messagebox.showwarning(
-                "Duplicate Session Name",
-                f"A session named '{new_name}' already exists.",
-                parent=self,
-            )
-            return
-
-        old_name = session.name
-        session.name = new_name
-
-        self.notebook.tab(
-            session,
-            text=new_name,
-        )
-
-        self.on_tab_changed()
-        self.schedule_save()
-
-        logger.info(
-            "Renamed session '%s' to '%s'.",
-            old_name,
-            new_name,
-        )
-
-    def close_active_session(self):
-        session = self.get_active_session()
-
-        if session is None:
-            return
-
-        # Empty sessions can be closed immediately.
-        # Non-empty sessions require confirmation.
-
-        if not session.is_empty():
-            confirmed = messagebox.askyesno(
-                "Close Session",
-                (
-                    f"Close session '{session.name}'?\n\n"
-                    "This will permanently remove the session "
-                    "and its saved settings, query, file list, "
-                    "and generated prompt.\n\n"
-                    "The actual source files will not be deleted."
-                ),
-                parent=self,
-                default=messagebox.NO,
-            )
-
-            if not confirmed:
-                return
-
-        tab_id = str(session)
-        session_name = session.name
-
-        tabs = self.notebook.tabs()
-        closed_index = tabs.index(tab_id)
-
-        self.notebook.forget(
-            session
-        )
-
-        self.sessions.pop(
-            tab_id,
-            None,
-        )
-
-        session.destroy()
-
-        # Always keep at least one session available.
-
-        if not self.sessions:
-            self.create_session(
-                name="Default"
-            )
-
-        else:
-            # Select the next tab, or the previous tab
-            # if the last tab was closed.
-
-            remaining_tabs = self.notebook.tabs()
-
-            next_index = min(
-                closed_index,
-                len(remaining_tabs) - 1,
-            )
-
-            self.notebook.select(
-                remaining_tabs[next_index]
-            )
-
-            active_session = self.get_active_session()
-
-            if active_session is not None:
-                active_session.query_input.focus_set()
-
-        self.update_session_count()
-        self.on_tab_changed()
-
-        # Save immediately after removing a session.
-
-        self.save_state()
-
-        logger.info(
-            "Closed session: %s",
-            session_name,
-        )
-
-    def on_tab_changed(self, event=None):
-        session = self.get_active_session()
-
-        if session:
-            self.title(
-                f"LLM Code Prompt Builder - {session.name}"
-            )
-
-            session.update_timestamp_label_text()
-
-        else:
-            self.title(
-                "LLM Code Prompt Builder"
-            )
-
-        self.schedule_save()
-
-    def update_session_count(self):
-        self.session_count_label.config(
-            text=f"Sessions: {len(self.sessions)}"
-        )
-
-    # ============================================================
-    # Automatic Window Geometry Saving
-    # ============================================================
-
-    def on_window_configure(self, event):
-        """
-        Automatically save when the application window
-        is moved or resized.
-        """
-        if event.widget is self:
+        self.sid, self.name, query, limit, search, manual, prompt, stamp = record
+        self.roots = {}
+        self.rules = {}
+        self.expanded = set()
+        self.nodes = {}
+        self.sizes = {}
+        self.items = {}
+        self.reverse = {}
+        self.states = {}
+        self.directory_children = {}
+        self.selected_cache = set()
+        self.search_job = None
+        self.search_term = ""
+        self.visible = {}
+        self.labels = {}
+        self.pending = {}
+        self.generation = 0
+        self.last_update = stamp
+        self.dead = False
+        self.save_job = None
+        self.limit = tk.StringVar(value=limit)
+        self.search = tk.StringVar(value=search)
+        self.manual = tk.StringVar(value=manual)
+        self.build(query, prompt)
+        for rid, path in app.db.execute('SELECT id,path FROM roots WHERE session_id=? ORDER BY id', (self.sid,)):
+            self.roots[rid] = path
+            self.rules[rid] = dict(app.db.execute('SELECT path,checked FROM rules WHERE root_id=?', (rid,)))
+            self.expanded.update((rid,p) for (p,) in app.db.execute('SELECT path FROM expanded WHERE root_id=?', (rid,)))
+            self.start_root(rid)
+        self.render()
+        for var in (self.limit, self.manual):
+            var.trace_add('write', self.schedule_save)
+        self.search.trace_add('write', self.search_changed)
+        self.query.bind('<<Modified>>', self.query_changed)
+        self.query.edit_modified(False)
+
+    def create_checkbox_images(self):
+        self.checkbox_images = {}
+        for state in range(3):
+            image = tk.PhotoImage(master=self, width=16, height=16)
+            image.put('#808080', to=(1, 1, 15, 15))
+            image.put('#FFFFFF', to=(2, 2, 14, 14))
+            if state in (1, 2):
+                image.put('#0078D4', to=(1, 1, 15, 15))
+            if state == 1:
+                for x, y in [(4, 7), (5, 8), (6, 9), (7, 8),
+                             (8, 7), (9, 6), (10, 5), (11, 4)]:
+                    image.put('#FFFFFF', to=(x, y, x + 2, y + 2))
+            elif state == 2:
+                image.put('#FFFFFF', to=(4, 7, 12, 9))
+            self.checkbox_images[state] = image
+
+    def build(self, query, prompt):
+        top = ttk.Frame(self, padding=8)
+        top.pack(fill='x')
+        ttk.Label(top, text='Query:').pack(anchor='w')
+        self.query = scrolledtext.ScrolledText(top, height=5, wrap='word')
+        self.query.pack(fill='x')
+        self.query.insert('1.0', query)
+        row = ttk.Frame(top)
+        row.pack(fill='x', pady=4)
+        ttk.Label(row, text='Max Total File Chars:').pack(side='left')
+        ttk.Entry(row, textvariable=self.limit, width=12).pack(side='left', padx=5)
+        entry = ttk.Entry(row, textvariable=self.manual)
+        entry.pack(side='left', fill='x', expand=True)
+        entry.bind('<Return>', lambda e: self.add_manual())
+        ttk.Button(row, text='Add Path', command=self.add_manual).pack(side='left')
+        drop = ttk.Label(top, text='Drag Files or Folders Here', anchor='center', relief='groove', padding=15)
+        drop.pack(fill='x', pady=4)
+        drop.drop_target_register(DND_FILES)
+        drop.dnd_bind('<<Drop>>', lambda e: self.add_paths(self.tk.splitlist(e.data)))
+        row = ttk.Frame(top)
+        row.pack(fill='x')
+        for label, cmd in [('Select File', self.choose_files), ('Select Folder', self.choose_folder), ('Remove Root', self.remove_root), ('Refresh', self.refresh_all)]:
+            ttk.Button(row, text=label, command=cmd).pack(side='left', padx=2)
+        pane = ttk.Panedwindow(self, orient='horizontal')
+        pane.pack(fill='both', expand=True, padx=8, pady=5)
+        left, right = ttk.Frame(pane), ttk.Frame(pane)
+        pane.add(left, weight=1)
+        pane.add(right, weight=1)
+        row = ttk.Frame(left)
+        row.pack(fill='x')
+        ttk.Button(row, text='Select All', command=lambda: self.select_all(True)).pack(side='left')
+        ttk.Button(row, text='Deselect All', command=lambda: self.select_all(False)).pack(side='left')
+        ttk.Label(row, text='Search:').pack(side='left', padx=4)
+        ttk.Entry(row, textvariable=self.search).pack(side='left', fill='x', expand=True)
+        treebox = ttk.Frame(left)
+        treebox.pack(fill='both', expand=True)
+        self.tree = ttk.Treeview(treebox, show='tree headings', columns=('size',), selectmode='browse')
+        self.create_checkbox_images()
+        self.tree.heading('#0', text='Name', anchor='w')
+        self.tree.heading('size', text='Size', anchor='e')
+        self.tree.column('size', width=100, minwidth=80, stretch=False, anchor='e')
+        bind_fast_scroll(self.tree, TREE_SCROLL_SPEED)
+        y = ttk.Scrollbar(treebox, orient='vertical', command=self.tree.yview)
+        x = ttk.Scrollbar(treebox, orient='horizontal', command=self.tree.xview)
+        self.tree.configure(yscrollcommand=y.set, xscrollcommand=x.set)
+        self.tree.grid(row=0, column=0, sticky='nsew')
+        y.grid(row=0, column=1, sticky='ns')
+        x.grid(row=1, column=0, sticky='ew')
+        treebox.rowconfigure(0, weight=1)
+        treebox.columnconfigure(0, weight=1)
+        self.normal = font.nametofont('TkDefaultFont').copy()
+        self.bold = self.normal.copy()
+        self.bold.configure(weight='bold')
+        self.tree.column('#0', width=360, minwidth=200, stretch=True)
+        self.tree.tag_configure('normal', font=self.normal)
+        self.tree.tag_configure('bold', font=self.bold)
+        self.tree.bind('<Double-Button-1>', self.click_tree)
+        self.tree.bind('<space>', self.space_tree)
+        self.tree.bind('<<TreeviewOpen>>', self.open_tree)
+        self.tree.bind('<<TreeviewClose>>', self.close_tree)
+        self.tree.bind('<Button-3>', self.context_menu)
+        self.selection_label = ttk.Label(left)
+        self.selection_label.pack(anchor='w')
+        self.scan_label = ttk.Label(left, wraplength=450)
+        self.scan_label.pack(anchor='w')
+        ttk.Button(right, text='Update Prompt', command=self.update_prompt).pack(pady=4)
+        self.output = scrolledtext.ScrolledText(right, wrap='word')
+        self.output.pack(fill='both', expand=True)
+        bind_fast_scroll(self.output, PROMPT_SCROLL_SPEED)
+        ttk.Button(right, text='Copy to Clipboard', command=self.copy).pack(pady=4)
+        self.stats = ttk.Label(right)
+        self.stats.pack(anchor='w')
+        self.timestamp = ttk.Label(right)
+        self.timestamp.pack(anchor='w')
+        self.set_prompt(prompt)
+
+    def schedule_save(self, *args):
+        if self.save_job is not None:
+            self.after_cancel(self.save_job)
+        self.save_job = self.after(750, self.save)
+
+    def query_changed(self, event):
+        if self.query.edit_modified():
+            self.query.edit_modified(False)
             self.schedule_save()
 
-    # ============================================================
-    # State Saving
-    # ============================================================
+    def search_changed(self, *args):
+        if self.search_job is not None:
+            self.after_cancel(self.search_job)
+        self.search_job = self.after(300, self.apply_search)
+        self.schedule_save()
 
-    def schedule_save(self):
-        """
-        Debounced automatic saving.
+    def apply_search(self):
+        self.search_job = None
+        self.render()
 
-        For example, typing ten characters quickly results
-        in one save instead of ten separate disk writes.
-        """
-        if self.loading_state or self.closing:
-            return
+    def save(self):
+        if self.save_job is not None:
+            self.after_cancel(self.save_job)
+            self.save_job = None
+        with self.app.db:
+            self.app.db.execute('UPDATE sessions SET query=?,char_limit=?,search=?,manual=? WHERE id=?', (content(self.query), self.limit.get(), self.search.get(), self.manual.get(), self.sid))
 
-        if self.save_after_id is not None:
-            self.after_cancel(
-                self.save_after_id
-            )
+    def add_manual(self):
+        self.add_paths([self.manual.get()])
+        self.manual.set('')
 
-        self.autosave_status_label.configure(
-            text="Unsaved changes...",
-            foreground="#996600",
-        )
+    def choose_files(self):
+        self.add_paths(filedialog.askopenfilenames(parent=self.app))
 
-        self.save_after_id = self.after(
-            AUTO_SAVE_DELAY_MS,
-            self.save_state,
-        )
+    def choose_folder(self):
+        path = filedialog.askdirectory(parent=self.app)
+        if path:
+            self.add_paths([path])
 
-    def save_state(self):
-        if self.save_after_id is not None:
-            self.after_cancel(
-                self.save_after_id
-            )
-
-            self.save_after_id = None
-
-        temporary_path = (
-            self.state_file_path + ".tmp"
-        )
-
-        try:
-            active_session = (
-                self.get_active_session()
-            )
-
-            # Notebook order is used rather than dictionary
-            # order so the saved order matches the visible tabs.
-
-            ordered_sessions = []
-
-            for tab_id in self.notebook.tabs():
-                session = self.sessions.get(
-                    tab_id
-                )
-
-                if session:
-                    ordered_sessions.append(
-                        session.get_state()
-                    )
-
-            state = {
-                "version": STATE_VERSION,
-
-                "window_geometry":
-                    self.geometry(),
-
-                "active_session": (
-                    active_session.name
-                    if active_session
-                    else None
-                ),
-
-                "sessions": ordered_sessions,
-            }
-
-            # Write to a temporary file first, then replace
-            # the existing state file.
-            #
-            # This reduces the chance of corrupting saved
-            # state if the application is interrupted.
-
-            with open(
-                temporary_path,
-                "w",
-                encoding="utf-8",
-            ) as file:
-                json.dump(
-                    state,
-                    file,
-                    indent=2,
-                    ensure_ascii=False,
-                )
-
-            os.replace(
-                temporary_path,
-                self.state_file_path,
-            )
-
-            self.autosave_status_label.configure(
-                text="All changes saved",
-                foreground="#38761d",
-            )
-
-            logger.debug(
-                "Saved %d session(s).",
-                len(ordered_sessions),
-            )
-
-            return True
-
-        except Exception as e:
-            logger.exception(
-                "Failed to save application state: %s",
-                e,
-            )
-
-            self.autosave_status_label.configure(
-                text="Auto-save failed",
-                foreground="#cc0000",
-            )
-
-            try:
-                if os.path.exists(temporary_path):
-                    os.remove(temporary_path)
-
-            except OSError:
-                pass
-
-            return False
-
-    # ============================================================
-    # State Loading / Migration
-    # ============================================================
-
-    def load_state(self):
-        if not os.path.exists(
-            self.state_file_path
-        ):
-            return
-
-        try:
-            with open(
-                self.state_file_path,
-                "r",
-                encoding="utf-8",
-            ) as file:
-                state = json.load(file)
-
-            if not isinstance(state, dict):
-                raise ValueError(
-                    "State must be a JSON object."
-                )
-
-        except Exception as e:
-            logger.exception(
-                "Failed to load application state: %s",
-                e,
-            )
-
-            # Preserve an unreadable state file instead of
-            # immediately overwriting it with an empty session.
-
-            backup_path = (
-                self.state_file_path
-                + ".invalid."
-                + datetime.now().strftime(
-                    "%Y%m%d_%H%M%S"
-                )
-            )
-
-            try:
-                os.replace(
-                    self.state_file_path,
-                    backup_path,
-                )
-
-                messagebox.showwarning(
-                    "State Loading Failed",
-                    (
-                        "The saved state could not be loaded.\n\n"
-                        "The original file was preserved at:\n"
-                        f"{backup_path}"
-                    ),
-                    parent=self,
-                )
-
-            except OSError:
-                logger.exception(
-                    "Failed to preserve invalid state file."
-                )
-
-                # Avoid opening an empty application that
-                # could overwrite the unreadable state.
-
-                raise
-
-            return
-
-        # --------------------------------------------------------
-        # Migrate Original Single-Session State
-        # --------------------------------------------------------
-
-        if "sessions" not in state:
-            logger.info(
-                "Migrating original single-session state."
-            )
-
-            self.create_session(
-                name="Default",
-                state=state,
-            )
-
-            return
-
-        # --------------------------------------------------------
-        # Restore Window Geometry
-        # --------------------------------------------------------
-
-        geometry = state.get(
-            "window_geometry"
-        )
-
-        if geometry:
-            try:
-                self.geometry(geometry)
-
-            except tk.TclError:
-                logger.warning(
-                    "Invalid saved window geometry: %s",
-                    geometry,
-                )
-
-        # --------------------------------------------------------
-        # Restore Sessions
-        # --------------------------------------------------------
-
-        for session_state in state.get(
-            "sessions",
-            [],
-        ):
-            if not isinstance(session_state, dict):
+    def add_paths(self, paths):
+        for raw in paths:
+            if not raw.strip():
                 continue
+            path = norm(os.path.expanduser(raw.strip().strip('"')))
+            if os.path.isfile(path):
+                path = os.path.dirname(path)
+            if not os.path.isdir(path):
+                messagebox.showwarning('Invalid path', path, parent=self.app)
+                continue
+            path = norm(os.path.realpath(path))
+            if path in self.roots.values():
+                continue
+            with self.app.db:
+                rid = self.app.db.execute('INSERT INTO roots(session_id,path) VALUES (?,?)', (self.sid,path)).lastrowid
+            self.roots[rid] = path
+            self.rules[rid] = {}
+            self.set_expanded(rid, path, True)
+            self.start_root(rid)
+        self.render()
 
-            name = session_state.get(
-                "name",
-                "Session",
-            )
+    def start_root(self, rid):
+        self.app.watch(self.sid, rid, self.roots[rid])
+        self.request_scan(rid)
 
-            self.create_session(
-                name=name,
-                state=session_state,
-                select=False,
-            )
+    def request_scan(self, rid):
+        if rid not in self.roots:
+            return
+        if rid in self.pending:
+            self.pending[rid][1] = True
+            return
+        self.generation += 1
+        token = self.generation
+        self.pending[rid] = [token, False]
+        root = self.roots[rid]
+        events, sid = self.app.events, self.sid
+        def worker():
+            try:
+                nodes, sizes, errors = scan(root)
+            except Exception as exc:
+                nodes, sizes, errors = {root: True}, {}, [str(exc)]
+            events.put(('scan', (sid, rid, token, nodes, sizes, errors)))
+        threading.Thread(target=worker, daemon=True).start()
+        self.scan_label.configure(text='Indexing directories…')
 
-        # --------------------------------------------------------
-        # Restore Active Session
-        # --------------------------------------------------------
+    def receive_scan(self, rid, token, nodes, sizes, errors):
+        pending = self.pending.get(rid)
+        if rid not in self.roots or not pending or pending[0] != token:
+            return
+        again = pending[1]
+        del self.pending[rid]
+        changed = self.nodes.get(rid) != nodes
+        sizes_changed = self.sizes.get(rid) != sizes
+        self.nodes[rid] = nodes
+        self.sizes[rid] = sizes
+        if errors:
+            logger.warning('Scan of %s: %s', self.roots[rid], errors[:5])
+        self.scan_label.configure(text='Some paths could not be indexed; see log.' if errors else 'Directory index up to date')
+        if changed:
+            self.render()
+        elif sizes_changed:
+            for (root_id, path), iid in self.items.items():
+                if root_id == rid:
+                    value = format_size(sizes.get(path))
+                    if self.tree.set(iid, 'size') != value:
+                        self.tree.set(iid, 'size', value)
+        if again:
+            self.request_scan(rid)
 
-        active_session_name = state.get(
-            "active_session"
-        )
+    def refresh_all(self):
+        for rid, path in self.roots.items():
+            self.app.watch(self.sid, rid, path)
+            self.request_scan(rid)
 
-        for session in self.sessions.values():
-            if session.name == active_session_name:
-                self.notebook.select(
-                    session
-                )
+    def effective(self, rid, path):
+        rules = self.rules[rid]
+        root = self.roots[rid]
+        while True:
+            if path in rules:
+                return bool(rules[path])
+            if path == root:
+                return False
+            parent = os.path.dirname(path)
+            if parent == path:
+                return False
+            path = parent
+
+    def set_rule(self, rid, path, checked):
+        rules = self.rules[rid]
+        removed = [p for p in rules if inside(p,path)]
+        with self.app.db:
+            self.app.db.executemany('DELETE FROM rules WHERE root_id=? AND path=?', [(rid,p) for p in removed])
+            self.app.db.execute('INSERT INTO rules(root_id,path,checked) VALUES (?,?,?)', (rid,path,int(checked)))
+        for p in removed:
+            del rules[p]
+        rules[path] = int(checked)
+
+    def select_all(self, checked):
+        # Global operation, independent of search filter.
+        for rid, path in self.roots.items():
+            self.set_rule(rid, path, checked)
+        self.refresh_checks()
+
+    def selected_files(self):
+        return sorted(self.selected_cache, key=str.casefold)
+
+    def calculate_states(self):
+        self.states.clear()
+        self.selected_cache.clear()
+        self.directory_children.clear()
+        self.visible.clear()
+        term = self.search_term
+        for rid, root in self.roots.items():
+            nodes = self.nodes.get(rid, {root: True})
+            children = {p: [] for p, d in nodes.items() if d}
+            for p in nodes:
+                if p != root:
+                    children.setdefault(os.path.dirname(p), []).append(p)
+            for group in children.values():
+                group.sort(key=lambda p: (not nodes[p], p.casefold()))
+            self.directory_children[rid] = children
+            rules = self.rules[rid]
+            order = []
+            stack = [(root, False)]
+            while stack:
+                path, inherited = stack.pop()
+                checked = bool(rules.get(path, inherited))
+                self.states[rid, path] = int(checked)
+                order.append(path)
+                if not nodes[path] and checked:
+                    self.selected_cache.add(path)
+                stack.extend((child, checked) for child in children.get(path, ()))
+            visible = set()
+            for path in reversed(order):
+                kids = children.get(path, ())
+                if kids:
+                    values = {self.states[rid, child] for child in kids}
+                    self.states[rid, path] = next(iter(values)) if len(values) == 1 else 2
+                if not term or term in path.casefold() or any(c in visible for c in kids) or path == root:
+                    visible.add(path)
+            self.visible[rid] = visible
+
+    def remove_item(self, iid):
+        stack = [iid]
+        while stack:
+            item = stack.pop()
+            stack.extend(self.tree.get_children(item))
+            key = self.reverse.pop(item, None)
+            if key is not None:
+                self.items.pop(key, None)
+                self.labels.pop(key, None)
+        self.tree.delete(iid)
+
+    def sync_branch(self, parent, keys):
+        # Only materialize immediate children of open directories.
+        desired = set(keys)
+        for iid in self.tree.get_children(parent):
+            if self.reverse.get(iid) not in desired:
+                self.remove_item(iid)
+        opened = []
+        for index, key in enumerate(keys):
+            rid, path = key
+            nodes = self.nodes.get(rid, {self.roots[rid]: True})
+            directory = nodes[path]
+            state = self.states[key]
+            label = ('📁  ' if directory else '') + (path if path == self.roots[rid] else os.path.basename(path))
+            tag = 'bold' if state == 1 and not directory else 'normal'
+            iid = self.items.get(key)
+            is_open = directory and (bool(self.search_term) or key in self.expanded)
+            if iid is None:
+                iid = self.tree.insert(parent, index, text=label, image=self.checkbox_images[state], tags=(tag,), open=is_open)
+                self.items[key] = iid
+                self.reverse[iid] = key
+                self.labels[key] = (label, tag, state)
+            else:
+                if self.tree.index(iid) != index:
+                    self.tree.move(iid, parent, index)
+                if self.labels.get(key) != (label, tag, state):
+                    self.tree.item(iid, text=label, image=self.checkbox_images[state], tags=(tag,))
+                    self.labels[key] = (label, tag, state)
+                if bool(self.tree.item(iid, 'open')) != is_open:
+                    self.tree.item(iid, open=is_open)
+            size = format_size(self.sizes.get(rid, {}).get(path))
+            if self.tree.set(iid, 'size') != size:
+                self.tree.set(iid, 'size', size)
+            kids = [(rid, c) for c in self.directory_children[rid].get(path, ()) if c in self.visible[rid]]
+            if is_open:
+                opened.append((iid, kids))
+            else:
+                existing = self.tree.get_children(iid)
+                if kids and len(existing) == 1 and existing[0] not in self.reverse:
+                    continue
+                for child in existing:
+                    self.remove_item(child)
+                if kids:
+                    self.tree.insert(iid, 'end', text='')
+        return opened
+
+    def render(self):
+        self.search_term = self.search.get().strip().casefold()
+        self.calculate_states()
+        stack = [('', list(self.roots.items()))]
+        while stack:
+            parent, keys = stack.pop()
+            stack.extend(self.sync_branch(parent, keys))
+        self.update_selection_label()
+
+    def update_selection_label(self):
+        self.selection_label.configure(text=f'Selected Files: {len(self.selected_cache):,} | Watched Directories: {len(self.roots)}')
+
+    def refresh_checks(self):
+        # No tree insertion, deletion, or reordering on checkbox clicks.
+        self.calculate_states()
+        for key, iid in self.items.items():
+            rid, path = key
+            state = self.states[key]
+            directory = self.nodes.get(rid, {self.roots[rid]: True})[path]
+            label, old_tag, old_state = self.labels[key]
+            tag = 'bold' if state == 1 and not directory else 'normal'
+            if (tag, state) != (old_tag, old_state):
+                self.tree.item(iid, text=label, image=self.checkbox_images[state], tags=(tag,))
+                self.labels[key] = (label, tag, state)
+        self.update_selection_label()
+
+    def toggle(self, iid):
+        key = self.reverse.get(iid)
+        if key:
+            rid, path = key
+            self.set_rule(rid,path,self.states[key] != 1)
+            self.refresh_checks()
+
+    def click_tree(self, event):
+        iid = self.tree.identify_row(event.y)
+        element = self.tree.identify_element(event.x,event.y)
+        if iid and 'indicator' not in element:
+            self.tree.focus(iid)
+            self.tree.selection_set(iid)
+            self.toggle(iid)
+        return 'break'
+
+    def space_tree(self, event):
+        self.toggle(self.tree.focus())
+        return 'break'
+
+    def set_expanded(self, rid, path, opened):
+        with self.app.db:
+            if opened:
+                self.expanded.add((rid,path))
+                self.app.db.execute('INSERT OR IGNORE INTO expanded VALUES (?,?)',(rid,path))
+            else:
+                self.expanded.discard((rid,path))
+                self.app.db.execute('DELETE FROM expanded WHERE root_id=? AND path=?',(rid,path))
+
+    def open_tree(self, event):
+        key = self.reverse.get(self.tree.focus())
+        if key and not self.search.get().strip():
+            self.set_expanded(*key, True)
+            self.after_idle(self.render)
+
+    def close_tree(self, event):
+        key = self.reverse.get(self.tree.focus())
+        if key and not self.search.get().strip():
+            self.set_expanded(*key, False)
+            self.after_idle(self.render)
+
+    def context_menu(self, event):
+        iid = self.tree.identify_row(event.y)
+        key = self.reverse.get(iid)
+        if key and self.roots[key[0]] == key[1]:
+            self.tree.focus(iid)
+            self.tree.selection_set(iid)
+            menu = tk.Menu(self, tearoff=False)
+            menu.add_command(label='Remove Root', command=self.remove_root)
+            menu.tk_popup(event.x_root,event.y_root)
+
+    def remove_root(self):
+        key = self.reverse.get(self.tree.focus())
+        if not key or self.roots[key[0]] != key[1]:
+            messagebox.showinfo('Remove Root','Highlight a root directory first.',parent=self.app)
+            return
+        rid,path = key
+        if not messagebox.askyesno('Remove Root',f'Remove this watched directory?\n\n{path}\n\nNo actual files will be deleted.',parent=self.app):
+            return
+        self.app.unwatch(self.sid,rid)
+        with self.app.db:
+            self.app.db.execute('DELETE FROM roots WHERE id=?',(rid,))
+        self.roots.pop(rid)
+        self.rules.pop(rid)
+        self.nodes.pop(rid,None)
+        self.sizes.pop(rid,None)
+        self.pending.pop(rid,None)
+        self.expanded = {k for k in self.expanded if k[0] != rid}
+        self.render()
+
+    def set_prompt(self, text):
+        self.output.configure(state='normal')
+        self.output.delete('1.0','end')
+        self.output.insert('1.0',text)
+        self.output.configure(state='disabled')
+        self.stats.configure(text=f'Characters: {len(text):,} | Words: {len(text.split()):,}')
+
+    def update_prompt(self):
+        if self.pending:
+            messagebox.showinfo('Indexing','Wait for directory indexing to finish.',parent=self.app)
+            return
+        files = []
+        skipped = []
+        for path in self.selected_files():
+            try:
+                with open(path, encoding='utf-8') as f:
+                    text = f.read()
+                if '\x00' in text:
+                    raise ValueError('Binary file')
+                files.append((path,text))
+            except (OSError, UnicodeError, ValueError) as exc:
+                skipped.append(path)
+                logger.warning('Skipping %s: %s',path,exc)
+        if not files:
+            messagebox.showinfo('Update Prompt','No selected files could be read.',parent=self.app)
+            return
+        try:
+            limit = max(0,int(self.limit.get() or '0'))
+        except ValueError:
+            messagebox.showwarning('Invalid limit','Enter a nonnegative integer.',parent=self.app)
+            return
+        allocations = [len(t) for _,t in files]
+        if limit and sum(allocations)>limit:
+            allocations = [0]*len(files)
+            remaining = limit
+            active = [i for i,(_,t) in enumerate(files) if t]
+            while active and remaining:
+                share, extra = divmod(remaining,len(active))
+                next_active = []
+                for pos,i in enumerate(active):
+                    amount = min(len(files[i][1])-allocations[i],share+(pos<extra))
+                    allocations[i] += amount
+                    remaining -= amount
+                    if allocations[i]<len(files[i][1]):
+                        next_active.append(i)
+                active = next_active
+        parts = [content(self.query),'\n\n']
+        for (path,text),n in zip(files,allocations):
+            if n < len(text):
+                if not n:
+                    continue
+                a = n//2
+                text = text[:a]+'\n\n...\n\n'+text[-(n-a):]
+            parts.append(f'CONTENTS OF {censor(path)}:\n\n{text}\n\n')
+        prompt = ''.join(parts)
+        self.set_prompt(prompt)
+        self.last_update = datetime.now().astimezone().isoformat()
+        with self.app.db:
+            self.app.db.execute('UPDATE sessions SET prompt=?,stamp=? WHERE id=?',(prompt,self.last_update,self.sid))
+        self.save()
+        self.tick()
+        if skipped:
+            messagebox.showwarning('Files skipped',f'{len(skipped)} selected files could not be read. See log.',parent=self.app)
+
+    def copy(self):
+        self.app.clipboard_clear()
+        self.app.clipboard_append(content(self.output))
+
+    def tick(self):
+        if not self.last_update:
+            self.timestamp.configure(text='Last Update: N/A')
+            return
+        stamp = datetime.fromisoformat(self.last_update)
+        seconds = max(0,int((datetime.now().astimezone()-stamp).total_seconds()))
+        days,seconds = divmod(seconds,86400)
+        hours,seconds = divmod(seconds,3600)
+        minutes,seconds = divmod(seconds,60)
+        elapsed = ', '.join(f'{v} {u}{"s" if v != 1 else ""}' for v,u in [(days,'day'),(hours,'hour'),(minutes,'minute'),(seconds,'second')] if v or u=='second')
+        self.timestamp.configure(text=f'Last Update: {stamp.astimezone():%I:%M:%S %p} ({elapsed} ago)')
+
+    def is_empty(self):
+        return not any((self.roots,content(self.query).strip(),content(self.output),self.manual.get(),self.search.get(),self.limit.get() not in ('','0')))
+
+
+class App(TkinterDnD.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title('LLM Code Prompt Builder')
+        self.geometry('1200x800')
+        self.minsize(900,600)
+        self.db = sqlite3.connect(DB_PATH)
+        self.db.execute('PRAGMA foreign_keys=ON')
+        self.db.executescript('''
+        CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,query TEXT DEFAULT '',char_limit TEXT DEFAULT '',search TEXT DEFAULT '',manual TEXT DEFAULT '',prompt TEXT DEFAULT '',stamp TEXT);
+        CREATE TABLE IF NOT EXISTS roots(id INTEGER PRIMARY KEY AUTOINCREMENT,session_id INTEGER REFERENCES sessions(id) ON DELETE CASCADE,path TEXT NOT NULL,UNIQUE(session_id,path));
+        CREATE TABLE IF NOT EXISTS rules(root_id INTEGER REFERENCES roots(id) ON DELETE CASCADE,path TEXT,checked INTEGER NOT NULL,PRIMARY KEY(root_id,path));
+        CREATE TABLE IF NOT EXISTS expanded(root_id INTEGER REFERENCES roots(id) ON DELETE CASCADE,path TEXT,PRIMARY KEY(root_id,path));
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);
+        ''')
+        self.events = queue.Queue()
+        self.observer = Observer()
+        self.observer.start()
+        self.watches = {}
+        self.sessions = {}
+        self.dirty = {}
+        self.closing = False
+        self.geometry_job = None
+        self.tabs = ttk.Notebook(self)
+        toolbar = ttk.Frame(self,padding=5)
+        toolbar.pack(fill='x')
+        for label,cmd in [('+ New Session',self.new),('Rename Session',self.rename),('Close Session',self.close_session)]:
+            ttk.Button(toolbar,text=label,command=cmd).pack(side='left',padx=3)
+        ttk.Label(self,text='Ctrl+Tab: Next session | Ctrl+Shift+Tab: Previous session | F1: Shortcuts').pack(side='bottom',anchor='w',padx=8)
+        self.tabs.pack(fill='both',expand=True)
+        self.make_menu()
+        for record in self.db.execute('SELECT * FROM sessions ORDER BY id').fetchall():
+            self.add_session(record)
+        if not self.sessions:
+            self.create('Default')
+        settings = dict(self.db.execute('SELECT key,value FROM settings'))
+        if settings.get('geometry'):
+            try:
+                self.geometry(settings['geometry'])
+            except tk.TclError:
+                pass
+        for s in self.sessions.values():
+            if str(s.sid)==settings.get('active'):
+                self.tabs.select(s)
+        self.tabs.bind('<<NotebookTabChanged>>',self.tab_changed)
+        self.bind('<Configure>',self.geometry_changed,add='+')
+        self.protocol('WM_DELETE_WINDOW',self.close)
+        self.after(150,self.poll)
+        self.after(1000,self.tick)
+        self.after(5000,self.recover_watches)
+
+    def watch(self,sid,rid,path):
+        key = (sid,rid)
+        if key in self.watches or not os.path.isdir(path):
+            return
+        try:
+            handler = ChangeHandler(self.events,key)
+            watch = self.observer.schedule(handler,path,recursive=True)
+            self.watches[key] = (watch,handler)
+        except Exception:
+            logger.exception('Unable to watch %s',path)
+
+    def unwatch(self,sid,rid):
+        pair = self.watches.pop((sid,rid),None)
+        if pair:
+            watch,handler = pair
+            try:
+                self.observer.remove_handler_for_watch(handler,watch)
+                if not any(w==watch for w,h in self.watches.values()):
+                    self.observer.unschedule(watch)
+            except KeyError:
+                pass
+        self.dirty.pop((sid,rid),None)
+
+    def recover_watches(self):
+        if self.closing:
+            return
+        for s in self.sessions.values():
+            for rid,path in s.roots.items():
+                key = (s.sid,rid)
+                pair = self.watches.get(key)
+                if pair and (not os.path.isdir(path) or not any(e.watch==pair[0] and e.is_alive() for e in self.observer.emitters)):
+                    self.unwatch(*key)
+                    s.request_scan(rid)
+                if key not in self.watches:
+                    self.watch(*key,path)
+                    s.request_scan(rid)
+        self.after(5000,self.recover_watches)
+
+    def poll(self):
+        if self.closing:
+            return
+        import time
+        now = time.monotonic()
+        by_id = {s.sid:s for s in self.sessions.values()}
+        for _ in range(2000):
+            try:
+                kind,data = self.events.get_nowait()
+            except queue.Empty:
                 break
+            if kind=='change':
+                sid,rid = data
+                if sid in by_id and rid in by_id[sid].roots:
+                    self.dirty[data] = now + 0.5
+            else:
+                sid,rid,token,nodes,sizes,errors = data
+                if sid in by_id:
+                    by_id[sid].receive_scan(rid,token,nodes,sizes,errors)
+        for key,due in list(self.dirty.items()):
+            if due<=now:
+                self.dirty.pop(key,None)
+                sid,rid = key
+                if sid in by_id:
+                    by_id[sid].request_scan(rid)
+        self.after(150,self.poll)
 
-        logger.info(
-            "Restored %d session(s).",
-            len(self.sessions),
-        )
+    def active(self):
+        return self.sessions.get(self.tabs.select())
 
-    # ============================================================
-    # Timestamp Timer
-    # ============================================================
+    def add_session(self,record):
+        s = Session(self,record)
+        self.sessions[str(s)] = s
+        self.tabs.add(s,text=s.name)
+        self.register_shortcuts(s)
+        return s
 
-    def update_all_timestamps(self):
-        """
-        One shared timer updates every session.
+    def create(self,name):
+        with self.db:
+            sid = self.db.execute('INSERT INTO sessions(name) VALUES (?)',(name,)).lastrowid
+        s = self.add_session(self.db.execute('SELECT * FROM sessions WHERE id=?',(sid,)).fetchone())
+        self.tabs.select(s)
 
-        Timestamps are calculated from the actual saved
-        datetime rather than incrementing a counter.
+    def new(self):
+        names = {s.name.casefold() for s in self.sessions.values()}
+        i = 1
+        while f'Session {i}'.casefold() in names:
+            i += 1
+        name = simpledialog.askstring('New Session','Session name:',initialvalue=f'Session {i}',parent=self)
+        if name and name.strip():
+            if name.strip().casefold() in names:
+                messagebox.showwarning('Duplicate name','That session already exists.',parent=self)
+            else:
+                self.create(name.strip())
 
-        This also accounts for time elapsed while the
-        application was closed.
-        """
-        self.timestamp_after_id = None
+    def rename(self):
+        s = self.active()
+        if not s:
+            return
+        name = simpledialog.askstring('Rename Session','Session name:',initialvalue=s.name,parent=self)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        if any(o is not s and o.name.casefold()==name.casefold() for o in self.sessions.values()):
+            messagebox.showwarning('Duplicate name','That session already exists.',parent=self)
+            return
+        with self.db:
+            self.db.execute('UPDATE sessions SET name=? WHERE id=?',(name,s.sid))
+        s.name = name
+        self.tabs.tab(s,text=name)
+        self.tab_changed()
+
+    def close_session(self):
+        s = self.active()
+        if not s:
+            return
+        if not s.is_empty() and not messagebox.askyesno('Close Session',f'Permanently remove session {s.name}?\nActual files will not be deleted.',parent=self,default='no'):
+            return
+        if s.save_job is not None:
+            s.after_cancel(s.save_job)
+        for rid in s.roots:
+            self.unwatch(s.sid,rid)
+        with self.db:
+            self.db.execute('DELETE FROM sessions WHERE id=?',(s.sid,))
+        self.tabs.forget(s)
+        self.sessions.pop(str(s))
+        s.destroy()
+        if not self.sessions:
+            self.create('Default')
+        self.tab_changed()
+
+    def cycle(self,direction):
+        tabs = self.tabs.tabs()
+        if tabs:
+            self.tabs.select(tabs[(tabs.index(self.tabs.select())+direction)%len(tabs)])
+            self.active().query.focus_set()
+
+    def setting(self,key,value):
+        with self.db:
+            self.db.execute('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,str(value)))
+
+    def tab_changed(self,event=None):
+        s = self.active()
+        if s:
+            self.title('LLM Code Prompt Builder - '+s.name)
+            self.setting('active',s.sid)
+
+    def geometry_changed(self,event):
+        if event.widget is self:
+            if self.geometry_job is not None:
+                self.after_cancel(self.geometry_job)
+            self.geometry_job = self.after(750,self.save_geometry)
+
+    def save_geometry(self):
+        self.geometry_job = None
 
         if self.closing:
             return
 
-        for session in self.sessions.values():
-            session.update_timestamp_label_text()
+        self.setting('geometry', self.geometry())
 
-        self.timestamp_after_id = self.after(
-            TIMESTAMP_UPDATE_INTERVAL_MS,
-            self.update_all_timestamps,
-        )
+    def make_menu(self):
+        menu = tk.Menu(self)
+        actions = [('Session',[('New Session','Ctrl+T','<Control-t>',self.new),('Rename Session','F2','<F2>',self.rename),('Close Session','Ctrl+W','<Control-w>',self.close_session),('Next Session','Ctrl+Tab','<Control-Tab>',lambda:self.cycle(1)),('Previous Session','Ctrl+Shift+Tab','<Control-Shift-Tab>',lambda:self.cycle(-1)),('Exit','','',self.close)]),('Prompt',[('Update Prompt','Ctrl+R','<Control-r>',lambda:self.active() and self.active().update_prompt()),('Copy to Clipboard','','',lambda:self.active() and self.active().copy())]),('Help',[('Keyboard Shortcuts','F1','<F1>',self.help)])]
+        for title,items in actions:
+            sub = tk.Menu(menu,tearoff=False)
+            for label,acc,seq,cmd in items:
+                sub.add_command(label=label,accelerator=acc,command=cmd)
+                if seq:
+                    self.bind_class('PromptShortcuts',seq,lambda e,c=cmd:(c(),'break')[1])
+            menu.add_cascade(label=title,menu=sub)
+        try:
+            self.bind_class('PromptShortcuts','<Control-ISO_Left_Tab>',lambda e:(self.cycle(-1),'break')[1])
+        except tk.TclError:
+            pass
+        self.configure(menu=menu)
+        self.register_shortcuts(self)
 
-    # ============================================================
-    # Mouse Scrolling
-    # ============================================================
+    def register_shortcuts(self,widget):
+        tags = widget.bindtags()
+        if 'PromptShortcuts' not in tags:
+            widget.bindtags(('PromptShortcuts',)+tags)
+        for child in widget.winfo_children():
+            self.register_shortcuts(child)
 
-    def on_mouse_wheel(self, event):
-        """
-        Scroll the active session's file list only when
-        the mouse is actually over that file list.
+    def help(self):
+        messagebox.showinfo('Keyboard Shortcuts','Ctrl+T: New session\nCtrl+W: Close session\nCtrl+Tab: Next session\nCtrl+Shift+Tab: Previous session\nCtrl+R: Update prompt\nF2: Rename session\nF1: Help\nSpace: Toggle focused tree item',parent=self)
 
-        Scrolling over the query or generated prompt
-        retains the Text widget's normal behavior.
-        """
-        session = self.get_active_session()
+    def tick(self):
+        if not self.closing:
+            for s in self.sessions.values():
+                s.tick()
+            self.after(1000,self.tick)
 
-        if session is None:
+    def close(self):
+        if self.closing:
             return
-
-        widget = event.widget
-
-        while widget is not None:
-            if widget in [
-                session.file_list_canvas,
-                session.file_list_frame,
-                session.file_list_container,
-            ]:
-                return session.on_mouse_wheel(
-                    event
-                )
-
-            widget = getattr(
-                widget,
-                "master",
-                None,
-            )
-
-    # ============================================================
-    # Application Closing
-    # ============================================================
-
-    def on_close(self):
-        # Save synchronously before destroying the widgets.
-
-        saved = self.save_state()
-
-        if not saved:
-            confirmed = messagebox.askyesno(
-                "State Saving Failed",
-                (
-                    "The application could not save its state.\n\n"
-                    "Close anyway?"
-                ),
-                parent=self,
-                default=messagebox.NO,
-            )
-
-            if not confirmed:
+        try:
+            for s in self.sessions.values():
+                s.save()
+            self.save_geometry()
+            self.tab_changed()
+        except sqlite3.Error as exc:
+            if not messagebox.askyesno('Save failed',f'{exc}\nClose anyway?',parent=self):
                 return
-
         self.closing = True
+        self.observer.stop()
+        self.observer.join(timeout=2)
 
-        if self.save_after_id is not None:
-            self.after_cancel(
-                self.save_after_id
-            )
+        # Cancel any pending window geometry save.
+        if self.geometry_job is not None:
+            self.after_cancel(self.geometry_job)
+            self.geometry_job = None
 
-            self.save_after_id = None
-
-        if self.timestamp_after_id is not None:
-            self.after_cancel(
-                self.timestamp_after_id
-            )
-
-            self.timestamp_after_id = None
-
+        # Close the database and destroy the window.
+        self.db.close()
         self.destroy()
 
 
-# ================================================================
-# Entry Point
-# ================================================================
-
-if __name__ == "__main__":
-    app = LLMCodePromptBuilder()
-    app.mainloop()
+if __name__ == '__main__':
+    App().mainloop()

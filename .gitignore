@@ -2,3 +2,4 @@ venv/
 *.pyc
 .idea/
 llm_code_prompt_builder_state.json
+directory_prompt_builder.sqlite3
