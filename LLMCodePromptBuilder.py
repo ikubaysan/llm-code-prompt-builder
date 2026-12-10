@@ -10,6 +10,7 @@ from tkinterdnd2 import TkinterDnD, DND_FILES
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 from Loggers import configure_console_logger
+from pathspec import GitIgnoreSpec
 
 configure_console_logger()
 logger = logging.getLogger(__name__)
@@ -74,31 +75,174 @@ def content(widget):
     return widget.get('1.0', 'end-1c')
 
 
+def load_gitignore(directory, errors):
+    """
+    Load the .gitignore belonging to a particular directory.
+
+    Returns None if the directory does not contain a .gitignore.
+    """
+    gitignore_path = os.path.join(directory, '.gitignore')
+
+    if not os.path.isfile(gitignore_path):
+        return None
+
+    # Git does not follow symbolic links for .gitignore files.
+    if os.path.islink(gitignore_path):
+        return None
+
+    try:
+        with open(
+            gitignore_path,
+            'r',
+            encoding='utf-8-sig',
+            errors='surrogateescape',
+        ) as file:
+            spec = GitIgnoreSpec.from_lines(file)
+
+        logger.debug('Loaded .gitignore: %s', gitignore_path)
+
+        return spec
+
+    except Exception as exc:
+        errors.append(
+            f'Unable to parse {gitignore_path}: {exc}'
+        )
+        return None
+
+
+def is_gitignored(path, is_directory, ignore_specs):
+    """
+    Determine whether a path is ignored by any applicable
+    .gitignore files.
+
+    Rules are evaluated from the root directory down to the
+    current directory, allowing deeper rules to override
+    earlier rules.
+    """
+    ignored = False
+
+    for base_directory, spec in ignore_specs:
+        relative_path = os.path.relpath(
+            path,
+            base_directory,
+        )
+
+        # Gitignore patterns always use forward slashes,
+        # including on Windows.
+        relative_path = relative_path.replace(os.sep, '/')
+
+        # Directory-only patterns require a trailing slash.
+        if is_directory:
+            relative_path += '/'
+
+        result = spec.check_file(relative_path)
+
+        # True: explicitly ignored.
+        # False: explicitly included by a negation rule.
+        # None: no matching rule.
+        if result.include is not None:
+            ignored = result.include
+
+    return ignored
+
+
 def scan(root):
-    # Do not traverse symbolic links or Windows junctions.
+    """
+    Recursively index a watched directory while respecting
+    .gitignore files at every directory level.
+    """
     nodes = {root: True}
     sizes = {}
-    stack = [root]
     errors = []
+
+    # Each stack entry contains a directory and the inherited
+    # .gitignore rules from its parent directories.
+    stack = [(root, ())]
+
+    ignored_count = 0
+
     while stack:
-        directory = stack.pop()
+        directory, inherited_specs = stack.pop()
+
+        # Load this directory's own .gitignore before
+        # processing any of its contents.
+        local_spec = load_gitignore(directory, errors)
+
+        if local_spec is not None:
+            ignore_specs = inherited_specs + (
+                (directory, local_spec),
+            )
+        else:
+            ignore_specs = inherited_specs
+
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
                     try:
-                        if entry.is_symlink() or getattr(os.path, 'isjunction', lambda p: False)(entry.path):
+                        # Do not index Git's internal metadata.
+                        if entry.name == '.git':
                             continue
+
+                        # Do not traverse symbolic links or
+                        # Windows junctions.
+                        if (
+                            entry.is_symlink()
+                            or getattr(
+                                os.path,
+                                'isjunction',
+                                lambda p: False,
+                            )(entry.path)
+                        ):
+                            continue
+
+                        is_directory = entry.is_dir(
+                            follow_symlinks=False
+                        )
+
+                        # Skip ignored files and directories
+                        # entirely, before adding them to
+                        # the directory index.
+                        if is_gitignored(
+                            entry.path,
+                            is_directory,
+                            ignore_specs,
+                        ):
+                            ignored_count += 1
+                            continue
+
                         path = norm(entry.path)
-                        if entry.is_dir(follow_symlinks=False):
+
+                        if is_directory:
                             nodes[path] = True
-                            stack.append(path)
-                        elif entry.is_file(follow_symlinks=False):
+
+                            # Descendants inherit the applicable
+                            # .gitignore rules.
+                            stack.append(
+                                (entry.path, ignore_specs)
+                            )
+
+                        elif entry.is_file(
+                            follow_symlinks=False
+                        ):
                             nodes[path] = False
-                            sizes[path] = entry.stat(follow_symlinks=False).st_size
+
+                            sizes[path] = entry.stat(
+                                follow_symlinks=False
+                            ).st_size
+
                     except OSError as exc:
                         errors.append(str(exc))
+
         except OSError as exc:
             errors.append(str(exc))
+
+    logger.debug(
+        'Indexed %s | Nodes: %s | Ignored entries: %s',
+        root,
+        len(nodes),
+        ignored_count,
+    )
+
     return nodes, sizes, errors
 
 
