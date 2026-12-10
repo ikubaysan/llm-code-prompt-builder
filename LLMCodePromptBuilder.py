@@ -666,7 +666,8 @@ class Session(ttk.Frame):
         self.output.delete('1.0','end')
         self.output.insert('1.0',text)
         self.output.configure(state='disabled')
-        self.stats.configure(text=f'Characters: {len(text):,} | Words: {len(text.split()):,}')
+        #self.stats.configure(text=f'Characters: {len(text):,} | Words: {len(text.split()):,}')
+        self.stats.configure(text=f'Characters: {len(text):,} | Words: {len(text.split()):,} | Lines: {len(text.splitlines()):,}')
 
     def update_prompt(self):
         if self.pending:
@@ -738,7 +739,11 @@ class Session(ttk.Frame):
         days,seconds = divmod(seconds,86400)
         hours,seconds = divmod(seconds,3600)
         minutes,seconds = divmod(seconds,60)
-        elapsed = ', '.join(f'{v} {u}{"s" if v != 1 else ""}' for v,u in [(days,'day'),(hours,'hour'),(minutes,'minute'),(seconds,'second')] if v or u=='second')
+        #elapsed = ', '.join(f'{v} {u}{"s" if v != 1 else ""}' for v,u in [(days,'day'),(hours,'hour'),(minutes,'minute'),(seconds,'second')] if v or u=='second')
+
+        # minutes only
+        elapsed = ', '.join(f'{v} {u}{"s" if v != 1 else ""}' for v,u in [(days,'day'),(hours,'hour'),(minutes,'minute')] if v or u=='minute')
+
         self.timestamp.configure(text=f'Last Update: {stamp.astimezone():%I:%M:%S %p} ({elapsed} ago)')
 
     def is_empty(self):
