@@ -20,6 +20,19 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'directory_pr
 TREE_SCROLL_SPEED = 3
 PROMPT_SCROLL_SPEED = 3
 
+THEMES = {
+    'light': dict(background='#F0F0F0', foreground='#202020', input_background='#FFFFFF',
+                  button_background='#E1E1E1', hover_background='#D5D5D5', border='#B0B0B0',
+                  selection_background='#0078D4', selection_foreground='#FFFFFF',
+                  checkbox_background='#FFFFFF', checkbox_border='#808080',
+                  checkbox_checked='#0078D4', checkbox_mark='#FFFFFF'),
+    'dark': dict(background='#202020', foreground='#E0E0E0', input_background='#292929',
+                 button_background='#353535', hover_background='#454545', border='#505050',
+                 selection_background='#264F78', selection_foreground='#FFFFFF',
+                 checkbox_background='#292929', checkbox_border='#909090',
+                 checkbox_checked='#0078D4', checkbox_mark='#FFFFFF'),
+}
+
 
 def format_size(size):
     if size is None:
@@ -76,173 +89,61 @@ def content(widget):
 
 
 def load_gitignore(directory, errors):
-    """
-    Load the .gitignore belonging to a particular directory.
-
-    Returns None if the directory does not contain a .gitignore.
-    """
-    gitignore_path = os.path.join(directory, '.gitignore')
-
-    if not os.path.isfile(gitignore_path):
+    path = os.path.join(directory, '.gitignore')
+    if not os.path.isfile(path) or os.path.islink(path):
         return None
-
-    # Git does not follow symbolic links for .gitignore files.
-    if os.path.islink(gitignore_path):
-        return None
-
     try:
-        with open(
-            gitignore_path,
-            'r',
-            encoding='utf-8-sig',
-            errors='surrogateescape',
-        ) as file:
-            spec = GitIgnoreSpec.from_lines(file)
-
-        logger.debug('Loaded .gitignore: %s', gitignore_path)
-
-        return spec
-
+        with open(path, encoding='utf-8-sig', errors='surrogateescape') as f:
+            return GitIgnoreSpec.from_lines(f)
     except Exception as exc:
-        errors.append(
-            f'Unable to parse {gitignore_path}: {exc}'
-        )
+        errors.append(f'Unable to parse {path}: {exc}')
         return None
 
 
 def is_gitignored(path, is_directory, ignore_specs):
-    """
-    Determine whether a path is ignored by any applicable
-    .gitignore files.
-
-    Rules are evaluated from the root directory down to the
-    current directory, allowing deeper rules to override
-    earlier rules.
-    """
     ignored = False
-
-    for base_directory, spec in ignore_specs:
-        relative_path = os.path.relpath(
-            path,
-            base_directory,
-        )
-
-        # Gitignore patterns always use forward slashes,
-        # including on Windows.
-        relative_path = relative_path.replace(os.sep, '/')
-
-        # Directory-only patterns require a trailing slash.
+    for base, spec in ignore_specs:
+        relative = os.path.relpath(path, base).replace(os.sep, '/')
         if is_directory:
-            relative_path += '/'
-
-        result = spec.check_file(relative_path)
-
-        # True: explicitly ignored.
-        # False: explicitly included by a negation rule.
-        # None: no matching rule.
+            relative += '/'
+        result = spec.check_file(relative)
         if result.include is not None:
             ignored = result.include
-
     return ignored
 
 
 def scan(root):
-    """
-    Recursively index a watched directory while respecting
-    .gitignore files at every directory level.
-    """
     nodes = {root: True}
     sizes = {}
     errors = []
-
-    # Each stack entry contains a directory and the inherited
-    # .gitignore rules from its parent directories.
     stack = [(root, ())]
-
     ignored_count = 0
-
     while stack:
-        directory, inherited_specs = stack.pop()
-
-        # Load this directory's own .gitignore before
-        # processing any of its contents.
-        local_spec = load_gitignore(directory, errors)
-
-        if local_spec is not None:
-            ignore_specs = inherited_specs + (
-                (directory, local_spec),
-            )
-        else:
-            ignore_specs = inherited_specs
-
+        directory, inherited = stack.pop()
+        local = load_gitignore(directory, errors)
+        specs = inherited + ((directory, local),) if local is not None else inherited
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
                     try:
-                        # Do not index Git's internal metadata.
-                        if entry.name == '.git':
+                        if entry.name == '.git' or entry.is_symlink() or getattr(os.path, 'isjunction', lambda p: False)(entry.path):
                             continue
-
-                        # Do not traverse symbolic links or
-                        # Windows junctions.
-                        if (
-                            entry.is_symlink()
-                            or getattr(
-                                os.path,
-                                'isjunction',
-                                lambda p: False,
-                            )(entry.path)
-                        ):
-                            continue
-
-                        is_directory = entry.is_dir(
-                            follow_symlinks=False
-                        )
-
-                        # Skip ignored files and directories
-                        # entirely, before adding them to
-                        # the directory index.
-                        if is_gitignored(
-                            entry.path,
-                            is_directory,
-                            ignore_specs,
-                        ):
+                        is_directory = entry.is_dir(follow_symlinks=False)
+                        if is_gitignored(entry.path, is_directory, specs):
                             ignored_count += 1
                             continue
-
                         path = norm(entry.path)
-
                         if is_directory:
                             nodes[path] = True
-
-                            # Descendants inherit the applicable
-                            # .gitignore rules.
-                            stack.append(
-                                (entry.path, ignore_specs)
-                            )
-
-                        elif entry.is_file(
-                            follow_symlinks=False
-                        ):
+                            stack.append((entry.path, specs))
+                        elif entry.is_file(follow_symlinks=False):
                             nodes[path] = False
-
-                            sizes[path] = entry.stat(
-                                follow_symlinks=False
-                            ).st_size
-
+                            sizes[path] = entry.stat(follow_symlinks=False).st_size
                     except OSError as exc:
                         errors.append(str(exc))
-
         except OSError as exc:
             errors.append(str(exc))
-
-    logger.debug(
-        'Indexed %s | Nodes: %s | Ignored entries: %s',
-        root,
-        len(nodes),
-        ignored_count,
-    )
-
+    logger.debug('Indexed %s | Nodes: %s | Ignored entries: %s', root, len(nodes), ignored_count)
     return nodes, sizes, errors
 
 
@@ -297,20 +198,28 @@ class Session(ttk.Frame):
         self.query.edit_modified(False)
 
     def create_checkbox_images(self):
+        colors = self.app.colors
         self.checkbox_images = {}
         for state in range(3):
             image = tk.PhotoImage(master=self, width=16, height=16)
-            image.put('#808080', to=(1, 1, 15, 15))
-            image.put('#FFFFFF', to=(2, 2, 14, 14))
+            image.put(colors['checkbox_border'], to=(1, 1, 15, 15))
+            image.put(colors['checkbox_background'], to=(2, 2, 14, 14))
             if state in (1, 2):
-                image.put('#0078D4', to=(1, 1, 15, 15))
+                image.put(colors['checkbox_checked'], to=(1, 1, 15, 15))
             if state == 1:
                 for x, y in [(4, 7), (5, 8), (6, 9), (7, 8),
                              (8, 7), (9, 6), (10, 5), (11, 4)]:
-                    image.put('#FFFFFF', to=(x, y, x + 2, y + 2))
+                    image.put(colors['checkbox_mark'], to=(x, y, x + 2, y + 2))
             elif state == 2:
-                image.put('#FFFFFF', to=(4, 7, 12, 9))
+                image.put(colors['checkbox_mark'], to=(4, 7, 12, 9))
             self.checkbox_images[state] = image
+
+    def apply_theme(self):
+        self.app.apply_classic_widget_theme(self)
+        old_images = self.checkbox_images
+        self.create_checkbox_images()
+        for key, iid in self.items.items():
+            self.tree.item(iid, image=self.checkbox_images[self.states.get(key, 0)])
 
     def build(self, query, prompt):
         top = ttk.Frame(self, padding=8)
@@ -730,6 +639,7 @@ class Session(ttk.Frame):
             self.tree.selection_set(iid)
             menu = tk.Menu(self, tearoff=False)
             menu.add_command(label='Remove Root', command=self.remove_root)
+            self.app.apply_classic_widget_theme(menu)
             menu.tk_popup(event.x_root,event.y_root)
 
     def remove_root(self):
@@ -838,9 +748,14 @@ class Session(ttk.Frame):
 class App(TkinterDnD.Tk):
     def __init__(self):
         super().__init__()
+
+        # Prevent the window from being visible during initialization.
+        self.withdraw()
+        self.attributes('-alpha', 0.0)
+
         self.title('LLM Code Prompt Builder')
         self.geometry('1200x800')
-        self.minsize(900,600)
+        self.minsize(900, 600)
         self.db = sqlite3.connect(DB_PATH)
         self.db.execute('PRAGMA foreign_keys=ON')
         self.db.executescript('''
@@ -858,6 +773,10 @@ class App(TkinterDnD.Tk):
         self.dirty = {}
         self.closing = False
         self.geometry_job = None
+        self.style = ttk.Style(self)
+        record = self.db.execute("SELECT value FROM settings WHERE key='dark_mode'").fetchone()
+        self.dark_mode = tk.BooleanVar(master=self, value=bool(record and record[0] == '1'))
+        self.apply_theme()
         record = self.db.execute("SELECT value FROM settings WHERE key='pane_ratio'").fetchone()
         try:
             self.pane_ratio = float(record[0]) if record else 0.5
@@ -889,9 +808,32 @@ class App(TkinterDnD.Tk):
         self.tabs.bind('<<NotebookTabChanged>>',self.tab_changed)
         self.bind('<Configure>',self.geometry_changed,add='+')
         self.protocol('WM_DELETE_WINDOW',self.close)
-        self.after(150,self.poll)
-        self.after(1000,self.tick)
-        self.after(5000,self.recover_watches)
+        self.after(150, self.poll)
+        self.after(1000, self.tick)
+        self.after(5000, self.recover_watches)
+
+        self.after(150, self.poll)
+        self.after(1000, self.tick)
+        self.after(5000, self.recover_watches)
+
+        # Complete layout calculations while hidden.
+        self.update_idletasks()
+
+        # Map the window while it is still completely transparent.
+        self.deiconify()
+
+        # Allow Windows and Tkinter to finish rendering.
+        self.update_idletasks()
+
+        # Restore visibility after rendering has completed.
+        self.after(100, self.show_window)
+
+    def show_window(self):
+        if self.closing:
+            return
+
+        self.update_idletasks()
+        self.attributes('-alpha', 1.0)
 
     def watch(self,sid,rid,path):
         key = (sid,rid)
@@ -966,6 +908,7 @@ class App(TkinterDnD.Tk):
         self.sessions[str(s)] = s
         self.tabs.add(s,text=s.name)
         self.register_shortcuts(s)
+        s.apply_theme()
         return s
 
     def create(self,name):
@@ -1063,6 +1006,96 @@ class App(TkinterDnD.Tk):
         if not self.closing:
             self.setting('geometry',self.geometry())
 
+    def toggle_dark_mode(self):
+        self.setting('dark_mode', int(self.dark_mode.get()))
+        self.apply_theme()
+
+    def apply_theme(self):
+        self.colors = c = THEMES['dark' if self.dark_mode.get() else 'light']
+        bg, fg = c['background'], c['foreground']
+        field, button, hover = c['input_background'], c['button_background'], c['hover_background']
+        border, selected, selected_fg = c['border'], c['selection_background'], c['selection_foreground']
+        self.style.theme_use('clam')
+        self.configure(background=bg)
+        self.style.configure('.', background=bg, foreground=fg, bordercolor=border,
+                             lightcolor=border, darkcolor=border, troughcolor=bg,
+                             focuscolor=border, fieldbackground=field, insertcolor=fg)
+        self.style.configure('TFrame', background=bg)
+        self.style.configure('TLabel', background=bg, foreground=fg)
+        self.style.configure('TButton', background=button, foreground=fg, bordercolor=border, padding=5)
+        self.style.map('TButton', background=[('pressed', border), ('active', hover)], foreground=[('disabled', '#808080')])
+        self.style.configure('TEntry', fieldbackground=field, foreground=fg, insertcolor=fg,
+                             selectbackground=selected, selectforeground=selected_fg, bordercolor=border)
+        self.style.configure('TNotebook', background=bg, bordercolor=border)
+        self.style.configure('TNotebook.Tab', background=button, foreground=fg, padding=(12, 6))
+        self.style.map('TNotebook.Tab', background=[('selected', field), ('active', hover)], foreground=[('selected', fg)])
+        self.style.configure('Treeview', background=field, fieldbackground=field, foreground=fg, bordercolor=border, rowheight=24)
+        self.style.map('Treeview', background=[('selected', selected)], foreground=[('selected', selected_fg)])
+        self.style.configure('Treeview.Heading', background=button, foreground=fg, bordercolor=border, relief='flat')
+        self.style.map('Treeview.Heading', background=[('active', hover)])
+        for orientation in ('Vertical', 'Horizontal'):
+            name = f'{orientation}.TScrollbar'
+            self.style.configure(name, background=button, troughcolor=bg, bordercolor=border,
+                                 arrowcolor=fg, lightcolor=button, darkcolor=button)
+            self.style.map(name, background=[('pressed', border), ('active', hover)])
+        self.style.configure('TPanedwindow', background=bg)
+        self.style.configure('Sash', background=border, sashthickness=6)
+        for option, value in {
+            '*Text.background': field, '*Text.foreground': fg, '*Text.insertBackground': fg,
+            '*Text.selectBackground': selected, '*Text.selectForeground': selected_fg,
+            '*Menu.background': bg, '*Menu.foreground': fg,
+            '*Menu.activeBackground': selected, '*Menu.activeForeground': selected_fg,
+        }.items():
+            self.option_add(option, value)
+        self.apply_classic_widget_theme(self)
+        for session in self.sessions.values():
+            session.apply_theme()
+
+    def apply_classic_widget_theme(self, widget):
+        c = self.colors
+
+        # ttk widgets must be styled through ttk.Style,
+        # not through classic Tkinter configuration options.
+        if not isinstance(widget, ttk.Widget):
+
+            if isinstance(widget, tk.Text):
+                widget.configure(
+                    background=c['input_background'],
+                    foreground=c['foreground'],
+                    insertbackground=c['foreground'],
+                    selectbackground=c['selection_background'],
+                    selectforeground=c['selection_foreground'],
+                    highlightbackground=c['border'],
+                    highlightcolor=c['selection_background'],
+                )
+
+            elif isinstance(widget, tk.Scrollbar):
+                widget.configure(
+                    background=c['button_background'],
+                    activebackground=c['hover_background'],
+                    troughcolor=c['background'],
+                    highlightbackground=c['background'],
+                    borderwidth=0,
+                )
+
+            elif isinstance(widget, tk.Menu):
+                widget.configure(
+                    background=c['background'],
+                    foreground=c['foreground'],
+                    activebackground=c['selection_background'],
+                    activeforeground=c['selection_foreground'],
+                    selectcolor=c['foreground'],
+                )
+
+            elif isinstance(widget, tk.Frame):
+                widget.configure(
+                    background=c['background'],
+                )
+
+        # Always process children, even if their parent is a ttk widget.
+        for child in widget.winfo_children():
+            self.apply_classic_widget_theme(child)
+
     def make_menu(self):
         menu = tk.Menu(self)
         actions = [('Session',[('New Session','Ctrl+T','<Control-t>',self.new),('Rename Session','F2','<F2>',self.rename),('Close Session','Ctrl+W','<Control-w>',self.close_session),('Next Session','Ctrl+Tab','<Control-Tab>',lambda:self.cycle(1)),('Previous Session','Ctrl+Shift+Tab','<Control-Shift-Tab>',lambda:self.cycle(-1)),('Exit','','',self.close)]),('Prompt',[('Update Prompt','Ctrl+R','<Control-r>',lambda:self.active() and self.active().update_prompt()),('Copy to Clipboard','','',lambda:self.active() and self.active().copy())]),('Help',[('Keyboard Shortcuts','F1','<F1>',self.help)])]
@@ -1077,7 +1110,11 @@ class App(TkinterDnD.Tk):
             self.bind_class('PromptShortcuts','<Control-ISO_Left_Tab>',lambda e:(self.cycle(-1),'break')[1])
         except tk.TclError:
             pass
+        view_menu = tk.Menu(menu, tearoff=False)
+        view_menu.add_checkbutton(label='Dark Mode', variable=self.dark_mode, command=self.toggle_dark_mode)
+        menu.add_cascade(label='View', menu=view_menu)
         self.configure(menu=menu)
+        self.apply_classic_widget_theme(menu)
         self.register_shortcuts(self)
 
     def register_shortcuts(self,widget):
