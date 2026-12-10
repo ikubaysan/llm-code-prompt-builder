@@ -13,6 +13,7 @@ from tkinter import (
     messagebox,
     font,
 )
+import subprocess
 from tkinterdnd2 import TkinterDnD, DND_FILES
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
@@ -333,6 +334,45 @@ class Session(ttk.Frame):
 
         self.query.bind('<<Modified>>', self.query_changed)
         self.query.edit_modified(False)
+
+    def open_in_explorer(self, path):
+        """
+        Open Windows File Explorer with the specified
+        file or folder highlighted.
+        """
+        path = os.path.normpath(os.path.abspath(path))
+
+        if not os.path.exists(path):
+            messagebox.showwarning(
+                'Path Not Found',
+                f'The following path no longer exists:\n\n{path}',
+                parent=self.app,
+            )
+            return
+
+        try:
+            subprocess.Popen([
+                'explorer.exe',
+                '/select,',
+                path,
+            ])
+
+            logger.debug(
+                'Opening in Windows File Explorer: %s',
+                path,
+            )
+
+        except OSError as exc:
+            logger.exception(
+                'Unable to open Windows File Explorer: %s',
+                path,
+            )
+
+            messagebox.showerror(
+                'Unable to Open File Explorer',
+                str(exc),
+                parent=self.app,
+            )
 
     def create_checkbox_images(self):
         colors = self.app.colors
@@ -1892,25 +1932,51 @@ class Session(ttk.Frame):
         iid = self.tree.identify_row(event.y)
         key = self.reverse.get(iid)
 
-        if key and self.roots[key[0]] == key[1]:
+        if key is None:
+            return 'break'
+
+        rid, path = key
+
+        # If the right-clicked item is already highlighted,
+        # preserve the existing multi-selection and its anchor.
+        #
+        # Otherwise, highlight only the right-clicked item.
+        if iid not in self.tree.selection():
             self.highlight_single_item(iid)
 
-            menu = tk.Menu(
-                self,
-                tearoff=False,
-            )
+        menu = tk.Menu(
+            self,
+            tearoff=False,
+        )
+
+        # Available for all files and directories.
+        # Always use the specific right-clicked item's path,
+        # regardless of how many items are highlighted.
+        menu.add_command(
+            label='Show in File Explorer',
+            command=lambda p=path: self.open_in_explorer(p),
+        )
+
+        # Root directories retain their existing removal option.
+        if self.roots.get(rid) == path:
+            menu.add_separator()
 
             menu.add_command(
                 label='Remove Root',
                 command=self.remove_root,
             )
 
-            self.app.apply_classic_widget_theme(menu)
+        self.app.apply_classic_widget_theme(menu)
 
+        try:
             menu.tk_popup(
                 event.x_root,
                 event.y_root,
             )
+        finally:
+            menu.grab_release()
+
+        return 'break'
 
     def remove_root(self):
         key = self.reverse.get(
