@@ -191,11 +191,16 @@ class Session(ttk.Frame):
         row.pack(fill='x')
         for label, cmd in [('Select File', self.choose_files), ('Select Folder', self.choose_folder), ('Remove Root', self.remove_root), ('Refresh', self.refresh_all)]:
             ttk.Button(row, text=label, command=cmd).pack(side='left', padx=2)
-        pane = ttk.Panedwindow(self, orient='horizontal')
+        pane = self.pane = ttk.Panedwindow(self, orient='horizontal')
         pane.pack(fill='both', expand=True, padx=8, pady=5)
         left, right = ttk.Frame(pane), ttk.Frame(pane)
         pane.add(left, weight=1)
         pane.add(right, weight=1)
+        self.pane_dragging = False
+        pane.bind('<Map>', self.pane_mapped, add='+')
+        pane.bind('<Configure>', self.pane_resized, add='+')
+        pane.bind('<ButtonPress-1>', self.pane_press, add='+')
+        pane.bind('<ButtonRelease-1>', self.pane_release, add='+')
         row = ttk.Frame(left)
         row.pack(fill='x')
         ttk.Button(row, text='Select All', command=lambda: self.select_all(True)).pack(side='left')
@@ -243,6 +248,31 @@ class Session(ttk.Frame):
         self.timestamp = ttk.Label(right)
         self.timestamp.pack(anchor='w')
         self.set_prompt(prompt)
+
+    def pane_mapped(self, event=None):
+        self.apply_pane_ratio()
+
+    def pane_resized(self, event=None):
+        self.apply_pane_ratio()
+
+    def apply_pane_ratio(self):
+        if self.app.closing or self.pane_dragging or not self.pane.winfo_ismapped():
+            return
+        width = self.pane.winfo_width()
+        if width > 1:
+            self.pane.sashpos(0, round(width * self.app.pane_ratio))
+
+    def pane_press(self, event):
+        self.pane_dragging = str(self.pane.identify(event.x, event.y)) == '0'
+
+    def pane_release(self, event):
+        if not self.pane_dragging:
+            return
+        self.pane_dragging = False
+        width = self.pane.winfo_width()
+        if width > 1 and not self.app.closing:
+            ratio = self.pane.sashpos(0) / width
+            self.app.set_pane_ratio(ratio)
 
     def schedule_save(self, *args):
         if self.save_job is not None:
@@ -684,6 +714,13 @@ class App(TkinterDnD.Tk):
         self.dirty = {}
         self.closing = False
         self.geometry_job = None
+        record = self.db.execute("SELECT value FROM settings WHERE key='pane_ratio'").fetchone()
+        try:
+            self.pane_ratio = float(record[0]) if record else 0.5
+            if not 0 <= self.pane_ratio <= 1:
+                self.pane_ratio = 0.5
+        except (ValueError, TypeError):
+            self.pane_ratio = 0.5
         self.tabs = ttk.Notebook(self)
         toolbar = ttk.Frame(self,padding=5)
         toolbar.pack(fill='x')
@@ -830,6 +867,9 @@ class App(TkinterDnD.Tk):
             return
         if s.save_job is not None:
             s.after_cancel(s.save_job)
+        if s.search_job is not None:
+            s.after_cancel(s.search_job)
+            s.search_job = None
         for rid in s.roots:
             self.unwatch(s.sid,rid)
         with self.db:
@@ -851,25 +891,33 @@ class App(TkinterDnD.Tk):
         with self.db:
             self.db.execute('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,str(value)))
 
+    def set_pane_ratio(self, ratio):
+        if self.closing or ratio == self.pane_ratio:
+            return
+        self.pane_ratio = ratio
+        self.setting('pane_ratio', ratio)
+
     def tab_changed(self,event=None):
+        if self.closing:
+            return
         s = self.active()
         if s:
             self.title('LLM Code Prompt Builder - '+s.name)
             self.setting('active',s.sid)
+            s.apply_pane_ratio()
 
     def geometry_changed(self,event):
-        if event.widget is self:
+        if event.widget is self and not self.closing:
             if self.geometry_job is not None:
                 self.after_cancel(self.geometry_job)
             self.geometry_job = self.after(750,self.save_geometry)
 
     def save_geometry(self):
-        self.geometry_job = None
-
-        if self.closing:
-            return
-
-        self.setting('geometry', self.geometry())
+        if self.geometry_job is not None:
+            self.after_cancel(self.geometry_job)
+            self.geometry_job = None
+        if not self.closing:
+            self.setting('geometry',self.geometry())
 
     def make_menu(self):
         menu = tk.Menu(self)
@@ -918,15 +966,11 @@ class App(TkinterDnD.Tk):
         self.closing = True
         self.observer.stop()
         self.observer.join(timeout=2)
-
-        # Cancel any pending window geometry save.
         if self.geometry_job is not None:
             self.after_cancel(self.geometry_job)
             self.geometry_job = None
-
-        # Close the database and destroy the window.
-        self.db.close()
         self.destroy()
+        self.db.close()
 
 
 if __name__ == '__main__':
